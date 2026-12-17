@@ -6,20 +6,21 @@
 
 ## 安装
 
-Python 3.11+。在独立虚拟环境中从 GitHub 安装：
+Python 3.11+。在独立虚拟环境中从 [PyPI](https://pypi.org/project/dataflow-l2/) 安装：
 
 ```sh
-python -m pip install 'dataflow-l2 @ git+https://github.com/submato/a-share-level2-python.git'
+python -m pip install dataflow-l2
 ```
 
-只读免费样例不需要第三方运行依赖。需要付费下载时把上面的 `dataflow-l2` 换成 `dataflow-l2[paid]`（cryptography）；要返回 DataFrame 则换成 `dataflow-l2[pandas]`（包含 cryptography 和 pandas）。发布到 PyPI 后可改用 `python -m pip install 'dataflow-l2[pandas]'`。
+读取免费样例不需要第三方运行依赖。按需安装扩展：
+
+- 付费下载：`python -m pip install "dataflow-l2[paid]"`（含 cryptography）。
+- 使用 `query()` 返回 DataFrame：`python -m pip install "dataflow-l2[pandas]"`（含 cryptography 和 pandas）。
 
 需要给 AI 客户端接入 stdio 工具时，可一次安装 [MCP 服务](https://github.com/submato/a-share-level2-mcp) 和 SDK：
 
 ```sh
-python -m pip install \
-  'dataflow-l2[paid] @ git+https://github.com/submato/a-share-level2-python.git' \
-  'dataflow-l2-mcp @ git+https://github.com/submato/a-share-level2-mcp.git'
+python -m pip install dataflow-l2-mcp
 ```
 
 ## 免费试读，无需密钥
