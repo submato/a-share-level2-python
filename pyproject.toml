@@ -1,0 +1,25 @@
+[build-system]
+requires = ["uv_build>=0.9,<0.12"]
+build-backend = "uv_build"
+
+[project]
+name = "dataflow-l2"
+version = "0.1.0"
+description = "A 股历史 Level2 Python SDK：免密样例、逐笔成交、委托、十档行情与本地缓存"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["A-share", "level2", "tick", "order-book"]
+
+[project.optional-dependencies]
+paid = ["cryptography>=42"]
+pandas = ["cryptography>=42", "pandas>=2"]
+
+[project.urls]
+Homepage = "https://level2.dataflowserver.org/products/level2/api/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=a-share-level2-python"
+Repository = "https://github.com/submato/a-share-level2-python"
+
+[tool.uv.build-backend]
+source-include = ["tests/*.py"]

@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+uv.lock
+.pytest_cache/
+.ruff_cache/
+.env*
+.DS_Store
+*.csv
+*.csv.gz
+*.pending
+*.part
