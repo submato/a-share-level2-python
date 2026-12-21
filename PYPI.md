@@ -18,6 +18,16 @@ print(client.sample_trades()[:3])
 `download()` 下载压缩 CSV，或安装 `dataflow-l2[pandas]` 后用 `query()` 读取 DataFrame。
 相同条件优先读取本地缓存，命中不联网、不扣量。默认缓存目录为 `~/.cache/dataflow-l2/`。
 
+0.1.4 起自动跳过周末和 2007–2026 年已知的交易所休市日。`download_batch()` 按交易日、
+证券顺序串行下载，返回 `(证券代码, 日期, 压缩文件路径或 None)` 列表。每笔未缓存下载单独计费。
+遇错保留缓存，用原参数重跑，已完成的单日文件不重复下载。不要与重叠日期的整段查询混用。
+
+```python
+# 需要下载权限；调用即执行，可能扣量
+results = client.download_batch(["588080.SH", "600519.SH"], "2026-12-04", "2026-12-07", channel="quotes")
+print(client.last_timings)  # 最后一笔下载的分段耗时（秒）
+```
+
 在 `download()` 或 `query()` 中传入 `refresh=True` 可单次刷新。也可用
 `client.clear_cache(symbol="588080.SH")` 清理当前密钥和服务地址下该证券的全部历史明细缓存。
 清理本身不扣量，返回立即删除的条数；旧版未标记的缓存下次访问时失效。

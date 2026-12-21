@@ -5,11 +5,14 @@ import json
 import os
 import re
 import warnings
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from datetime import date, time as clock
 from hashlib import sha256
-from http.client import HTTPConnection, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPSConnection, RemoteDisconnected
 from ipaddress import ip_address
 from pathlib import Path
+from threading import local
+from time import perf_counter
 from typing import Optional
 from urllib.parse import urlsplit
 from urllib.request import urlopen
@@ -21,6 +24,60 @@ _CHUNK = 1024 * 1024
 _MAX_SAMPLE_BYTES = 1024 * 1024
 _SITE = "https://level2.dataflowserver.org"
 _REQUEST_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+
+# Weekday closures from the service's exchange_calendars 4.13.4 XSHG sessions.
+# Unknown years skip weekends only: never guess a future weekday closure.
+_CLOSURES = {
+    2007: "0101 0102 0103 0219 0220 0221 0222 0223 0501 0502 0503 0504 0507 1001 1002 1003 1004 1005 1231",
+    2008: "0101 0206 0207 0208 0211 0212 0404 0501 0502 0609 0915 0929 0930 1001 1002 1003",
+    2009: "0101 0102 0126 0127 0128 0129 0130 0406 0501 0528 0529 1001 1002 1005 1006 1007 1008",
+    2010: "0101 0215 0216 0217 0218 0219 0405 0503 0614 0615 0616 0922 0923 0924 1001 1004 1005 1006 1007",
+    2011: "0103 0202 0203 0204 0207 0208 0404 0405 0502 0606 0912 1003 1004 1005 1006 1007",
+    2012: "0102 0103 0123 0124 0125 0126 0127 0402 0403 0404 0430 0501 0622 1001 1002 1003 1004 1005",
+    2013: "0101 0102 0103 0211 0212 0213 0214 0215 0404 0405 0429 0430 0501 0610 0611 0612 0919 0920 1001 1002 1003 1004 1007",
+    2014: "0101 0131 0203 0204 0205 0206 0407 0501 0502 0602 0908 1001 1002 1003 1006 1007",
+    2015: "0101 0102 0218 0219 0220 0223 0224 0406 0501 0622 0903 0904 1001 1002 1005 1006 1007",
+    2016: "0101 0208 0209 0210 0211 0212 0404 0502 0609 0610 0915 0916 1003 1004 1005 1006 1007",
+    2017: "0102 0127 0130 0131 0201 0202 0403 0404 0501 0529 0530 1002 1003 1004 1005 1006",
+    2018: "0101 0215 0216 0219 0220 0221 0405 0406 0430 0501 0618 0924 1001 1002 1003 1004 1005 1231",
+    2019: "0101 0204 0205 0206 0207 0208 0405 0501 0502 0503 0607 0913 1001 1002 1003 1004 1007",
+    2020: "0101 0124 0127 0128 0129 0130 0131 0406 0501 0504 0505 0625 0626 1001 1002 1005 1006 1007 1008",
+    2021: "0101 0211 0212 0215 0216 0217 0405 0503 0504 0505 0614 0920 0921 1001 1004 1005 1006 1007",
+    2022: "0103 0131 0201 0202 0203 0204 0404 0405 0502 0503 0504 0603 0912 1003 1004 1005 1006 1007",
+    2023: "0102 0123 0124 0125 0126 0127 0405 0501 0502 0503 0622 0623 0929 1002 1003 1004 1005 1006",
+    2024: "0101 0209 0212 0213 0214 0215 0216 0404 0405 0501 0502 0503 0610 0916 0917 1001 1002 1003 1004 1007",
+    2025: "0101 0128 0129 0130 0131 0203 0204 0404 0501 0502 0505 0602 1001 1002 1003 1006 1007 1008",
+    2026: "0101 0102 0216 0217 0218 0219 0220 0223 0406 0501 0504 0505 0619 0925 1001 1002 1005 1006 1007",
+}
+
+
+def _trading_days(start, end):
+    if not all(isinstance(v, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", v) for v in (start, end)):
+        raise ValueError("日期格式应为 YYYY-MM-DD")
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    if first > last:
+        raise ValueError("开始日期不能晚于结束日期")
+    for ordinal in range(first.toordinal(), last.toordinal() + 1):
+        day = date.fromordinal(ordinal)
+        if day.weekday() < 5 and f"{day.month:02}{day.day:02}" not in _CLOSURES.get(day.year, ""):
+            yield day.isoformat()
+
+
+def _check_options(channel, fields, start_time, end_time):
+    if not isinstance(channel, str) or channel.strip().lower() not in ("trades", "orders", "quotes"):
+        raise ValueError("Invalid channel")
+    if fields is not None and (
+        not isinstance(fields, (list, tuple)) or not fields
+        or any(not isinstance(f, str) or not f.strip() or not f.isprintable() for f in fields)
+        or len(set(fields)) != len(fields)
+    ):
+        raise ValueError("fields 应为非空且不重复的字段列表")
+    for value in (start_time, end_time):
+        if value is not None and (not isinstance(value, str) or not re.fullmatch(
+                r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{3})?", value, re.ASCII)):
+            raise ValueError("时间格式应为 HH:MM:SS 或 HH:MM:SS.mmm")
+    if start_time and end_time and clock.fromisoformat(start_time) > clock.fromisoformat(end_time):
+        raise ValueError("开始时间不能晚于结束时间")
 
 
 class Level2Error(RuntimeError):
@@ -164,6 +221,7 @@ class Level2:
         if sample_client not in ("sdk", "mcp", None):
             raise ValueError("sample_client must be sdk, mcp or None")
         self._sample_client = sample_client if origin.rstrip("/") == _SITE else None
+        self._metrics = local()
         self.cache_hits = {"sample": 0, "download": 0, "empty": 0}
         self._samples = origin.rstrip("/") + "/products/level2/api/sample"
         self.base = self._samples + "/v2"
@@ -172,33 +230,42 @@ class Level2:
         self._edge = os.getenv("LEVEL2_EDGE_ORIGIN", _SITE if origin.rstrip("/") == _SITE else None) \
             if edge_origin is None else edge_origin
 
-    @contextmanager
-    def _post(self, edge, path, body):
+    @property
+    def last_timings(self):
+        """Last download on this thread; elapsed seconds, no identifiers or credentials."""
+        return dict(getattr(self._metrics, "timings", {}))
+
+    @staticmethod
+    def _connection(edge, timeout):
         # http.client never follows redirects, including 307/308 POST redirects.
         transport = HTTPSConnection if edge.scheme == "https" else HTTPConnection
         # An explicit port prevents http.client from re-parsing bare IPv6 hosts.
         port = edge.port if edge.port is not None else (443 if edge.scheme == "https" else 80)
-        # A cold full-year export can take several minutes before the first byte.
-        connection = transport(edge.hostname, port, timeout=1800 if path == "/v1/query" else 45)
-        try:
-            prefix = "/level2" if edge.hostname == "level2.dataflowserver.org" else ""
-            connection.request("POST", prefix + path, body, {
-                "Authorization": f"Bearer {self._key}",
-                "Content-Type": "application/json",
-            })
-            with connection.getresponse() as response:
-                if response.status != 200 and not (path == "/v1/query" and response.status == 204):
-                    try:
-                        error = json.loads(response.read(65536))
-                    except ValueError:
-                        error = None
-                    message = error.get("error") if isinstance(error, dict) else None
-                    if not isinstance(message, str) or self._key in message:
-                        message = None
-                    raise Level2Error(message or "Unexpected edge response", response.status)
-                yield response
-        finally:
-            connection.close()
+        return transport(edge.hostname, port, timeout=timeout)
+
+    @contextmanager
+    def _post(self, connection, edge, path, body):
+        prefix = "/level2" if edge.hostname == "level2.dataflowserver.org" else ""
+        connection.request("POST", prefix + path, body, {
+            "Authorization": f"Bearer {self._key}",
+            "Content-Type": "application/json",
+        })
+        with connection.getresponse() as response:
+            for item in response.getheader("Server-Timing", "").split(","):
+                match = re.fullmatch(r"(admit|export|encrypt|reserve|empty|confirm);dur=(\d{1,10}(?:\.\d+)?)",
+                                     item.strip(), re.ASCII)
+                if match:
+                    self._metrics.timings[f"server_{match[1]}_s"] = float(match[2]) / 1000
+            if response.status != 200 and not (path == "/v1/query" and response.status == 204):
+                try:
+                    error = json.loads(response.read(65536))
+                except ValueError:
+                    error = None
+                message = error.get("error") if isinstance(error, dict) else None
+                if not isinstance(message, str) or self._key in message:
+                    message = None
+                raise Level2Error(message or "Unexpected edge response", response.status)
+            yield response
 
     def _cache_scope(self, symbol):
         edge = _edge_url(self._edge)
@@ -261,11 +328,45 @@ class Level2:
         with self._download(symbol, start_date, end_date, channel, fields, start_time, end_time, refresh) as path:
             return path
 
+    def download_batch(self, symbols, start_date, end_date, channel="trades", *,
+                       fields=None, start_time=None, end_time=None):
+        """Download serially, returning (symbol, trading day, path or None) tuples.
+
+        Each uncached symbol/day is billed separately. Repeat with the same
+        arguments and cache to resume, including an interrupted confirmation.
+        """
+        if not isinstance(symbols, (list, tuple)) or not symbols:
+            raise ValueError("symbols 应为非空证券代码列表")
+        _check_options(channel, fields, start_time, end_time)
+        unique = {}
+        for symbol in symbols:
+            # Validate the entire list before making the first billable request.
+            _, _, tag = self._cache_scope(symbol)
+            unique.setdefault(tag, symbol)
+        results = []
+        self._metrics.timings = {"source": "closed"}
+        for day in _trading_days(start_date, end_date):
+            for symbol in unique.values():
+                try:
+                    path = self.download(symbol, day, day, channel, fields=fields,
+                                         start_time=start_time, end_time=end_time)
+                except (Level2Error, OSError, HTTPException) as exc:
+                    exc.add_note(f"批量下载停在 {symbol} {day}。保留缓存，使用相同参数重跑可续传。")
+                    raise
+                results.append((symbol, day, path))
+        return results
+
     @contextmanager
     def _download(self, symbol, start_date, end_date, channel, fields, start_time, end_time, refresh):
+        self._metrics.timings = {}
         if type(refresh) is not bool:
             raise ValueError("refresh must be a bool")
         edge, prefix, tag = self._cache_scope(symbol)
+        _check_options(channel, fields, start_time, end_time)
+        if next(_trading_days(start_date, end_date), None) is None:
+            self._metrics.timings["source"] = "closed"
+            yield None
+            return
         query = dict(symbol=symbol, start_date=start_date, end_date=end_date, channel=channel)
         options = dict(fields=fields, start_time=start_time, end_time=end_time)
         query.update({name: value for name, value in options.items() if value is not None})
@@ -320,6 +421,7 @@ class Level2:
                     hit = max(files, key=lambda p: p.stat().st_mtime_ns)
                     if joined and current.startswith(b"resume"):
                         _warn_recovered()
+                    self._metrics.timings["source"] = "cache"
                     self.cache_hits["empty" if hit.name == "empty" else "download"] += 1
                     yield None if hit.name == "empty" else hit
                     return
@@ -340,8 +442,15 @@ class Level2:
     def _fetch(self, edge, body, directory, pending):
         from cryptography.hazmat.primitives import ciphers
 
+        timings = self._metrics.timings
+        timings["source"] = "resume" if pending else "network"
+        with closing(self._connection(edge, 45 if pending else 1800)) as connection:
+            return self._transfer(connection, edge, body, directory, pending, timings, ciphers)
+
+    def _transfer(self, connection, edge, body, directory, pending, timings, ciphers):
         result = directory / "result.csv.gz"
         empty = directory / "empty"
+        reused = False
         if pending is not None:
             with pending.open("rb") as wire:
                 digest = sha256()
@@ -350,29 +459,57 @@ class Level2:
             if digest.hexdigest() != pending.stem.split(".")[-1]:
                 raise Level2Error("Corrupt pending result; cannot safely retry")
         else:
-            with self._post(edge, "/v1/query", body) as response:
+            start = perf_counter()
+            with self._post(connection, edge, "/v1/query", body) as response:
+                headers = perf_counter()
+                timings["query_s"] = headers - start
                 if response.status == 204:
                     empty.touch()
                     result.unlink(missing_ok=True)
                     return None
                 pending = _receive(response, directory)
+                timings["download_s"] = perf_counter() - headers
+                if response.will_close:
+                    connection.close()
+                else:
+                    reused = connection.sock is not None
 
         request_id, size, checksum = pending.stem.split(".")
         if not re.fullmatch(_REQUEST_ID, request_id) or pending.stat().st_size != int(size) + 28:
             raise Level2Error("Invalid pending result; cannot safely retry")
         confirmation = json.dumps({"request_id": request_id, "sha256": checksum}).encode()
+        # Only reuse a socket within this download. Never replay the query.
+        start = perf_counter()
+        connection.timeout = 45
+        timings["reused_connection"] = reused
         try:
-            with self._post(edge, "/v1/confirm", confirmation) as response:
-                receipt = json.loads(response.read(65536))
+            try:
+                if reused:
+                    connection.sock.settimeout(45)
+                with self._post(connection, edge, "/v1/confirm", confirmation) as response:
+                    receipt = json.loads(response.read(65536))
+            except (RemoteDisconnected, BrokenPipeError):
+                if not reused:
+                    raise
+                # A stale keep-alive may have closed after the response. Only
+                # confirmation is idempotent for this already persisted receipt.
+                connection.close()
+                timings["confirm_reconnect"] = True
+                with self._post(connection, edge, "/v1/confirm", confirmation) as response:
+                    receipt = json.loads(response.read(65536))
         except Level2Error as exc:
             if exc.status == 410:
                 pending.unlink()
             raise
+        finally:
+            timings["confirm_s"] = perf_counter() - start
         if (not isinstance(receipt, dict) or type(receipt.get("bytes")) is not int
                 or receipt["bytes"] != int(size) or not isinstance(receipt.get("key"), str)
                 or not re.fullmatch(r"[0-9a-fA-F]{64}", receipt["key"])):
             raise Level2Error("Invalid confirmation receipt")
+        start = perf_counter()
         _decrypt(pending, result, int(size), bytes.fromhex(receipt["key"]), ciphers)
+        timings["decrypt_s"] = perf_counter() - start
         empty.unlink(missing_ok=True)
         return result
 

@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "dataflow-l2"
-version = "0.1.3"
+version = "0.1.4"
 description = "A 股历史 Level2 Python SDK：免密样例、逐笔成交、委托、十档行情与本地缓存"
 readme = "PYPI.md"
 license = "MIT"

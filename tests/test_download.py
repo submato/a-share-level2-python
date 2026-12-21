@@ -4,11 +4,12 @@ import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
-from http.client import HTTPResponse
+from http.client import HTTPResponse, RemoteDisconnected
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
 from unittest.mock import Mock, patch
 
 from cryptography.exceptions import InvalidTag
@@ -68,6 +69,129 @@ class Level2DownloadTests(TestCase):
 
     def paths(self):
         return [call.args[1] for call in self.connection.request.call_args_list]
+
+    def test_xshg_calendar_matches_service_and_does_not_guess_future_holidays(self):
+        days = list(sdk._trading_days("2007-01-01", "2026-12-31"))
+        self.assertEqual(len(days), 4860)
+        self.assertEqual(sha256(",".join(days).replace("-", "").encode()).hexdigest(),
+                         "be767f66daac867cca16c88e3bab836d51b791176c1ca3ba684677706eb039fa")
+        self.assertEqual(list(sdk._trading_days("2027-01-01", "2027-01-03")), ["2027-01-01"])
+
+    def test_closed_dates_are_local_including_holiday_week_and_refresh(self):
+        client = self.client_for()
+        for start, end in [("2026-12-19", "2026-12-20"), ("2026-10-01", "2026-10-07"),
+                           ("2026-02-14", "2026-02-23")]:
+            self.assertIsNone(client.download("588080.SH", start, end, refresh=True))
+            frame = client.query("588080.SH", start, end, fields=["time"])
+            self.assertTrue(frame.empty)
+            self.assertEqual(list(frame), ["time"])
+            self.assertEqual(client.last_timings, {"source": "closed"})
+            self.assertEqual(client.download_batch(["588080"], start, end), [])
+        self.https.assert_not_called()
+        self.assertFalse(list(self.cache.iterdir()))
+
+    def test_batch_validates_before_billing_and_preserves_single_range(self):
+        client = self.client_for()
+        for symbols in ([], "588080", ["600519", "invalid"]):
+            with self.assertRaises(ValueError):
+                client.download_batch(symbols, "2026-12-18", "2026-12-21")
+        for start, end in [("2026-12-20", "2026-12-19"), ("2026-02-30", "2026-03-01")]:
+            with self.assertRaises(ValueError):
+                client.download_batch(["600519"], start, end)
+        with self.assertRaises(ValueError):
+            client.download("600519", "2026-12-19", "2026-12-19", start_time="25:00:00")
+        self.https.assert_not_called()
+        self.connection.getresponse.side_effect = [response(204)]
+        client.download("600519", "2026-12-19", "2026-12-21")
+        sent = json.loads(self.connection.request.call_args.args[2])
+        self.assertEqual((sent["start_date"], sent["end_date"]), ("2026-12-19", "2026-12-21"))
+
+    def test_serial_batch_skips_holidays_deduplicates_and_resumes_confirmation(self):
+        args = (["588080.SH", "588080.SZ", "600519.SH"], "2026-09-30", "2026-10-08", "quotes")
+        opts = dict(fields=["time"], start_time="09:30:00")
+        self.connection.getresponse.side_effect = [
+            self.query(), response(body=self.receipt), self.query(), TimeoutError(),
+            response(body=self.receipt), response(204), response(204),
+        ]
+        with self.assertRaises(TimeoutError) as ctx:
+            self.client_for().download_batch(*args, **opts)
+        self.assertIn("600519.SH 2026-09-30", ctx.exception.__notes__[0])
+        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm"] * 2)
+        results = self.client_for().download_batch(*args, **opts)
+        self.assertEqual([(sym, day, path is None) for sym, day, path in results], [
+            ("588080.SH", "2026-09-30", False), ("600519.SH", "2026-09-30", False),
+            ("588080.SH", "2026-10-08", True), ("600519.SH", "2026-10-08", True),
+        ])
+        self.assertEqual(self.client_for().download_batch(*args, **opts), results)
+        self.assertEqual(self.paths()[4:], ["/v1/confirm", "/v1/query", "/v1/query"])
+        for call in self.connection.request.call_args_list:
+            if call.args[1] == "/v1/query":
+                sent = json.loads(call.args[2])
+                self.assertEqual(sent["start_date"], sent["end_date"])
+                self.assertEqual(sent["fields"], ["time"])
+                self.assertEqual(sent["start_time"], "09:30:00")
+
+    def test_stale_keepalive_retries_only_identical_confirmation(self):
+        self.connection.getresponse.side_effect = [
+            self.query(), RemoteDisconnected("stale"), response(body=self.receipt),
+        ]
+        client = self.client_for()
+        self.assertEqual(client.download(*self.args).read_bytes(), self.csv)
+        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm", "/v1/confirm"])
+        calls = self.connection.request.call_args_list
+        self.assertEqual(calls[1].args[2], calls[2].args[2])
+        self.assertTrue(client.last_timings["confirm_reconnect"])
+        self.assertFalse(list(self.cache.rglob("*.pending")))
+
+    def test_http11_download_and_confirm_use_one_socket(self):
+        from http.client import HTTPConnection
+
+        requests = []
+        wire, receipt = self.wire, json.dumps(self.receipt).encode()
+        request_id, size = self.request_id, len(self.csv)
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                requests.append((self.path, self.client_address))
+                self.send_response(200)
+                if self.path == "/v1/query":
+                    payload = wire
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("X-Request-ID", request_id)
+                    self.send_header("X-Result-Bytes", str(size))
+                    self.send_header("Server-Timing", "admit;dur=100, export;dur=200.00")
+                else:
+                    payload = receipt
+                    self.send_header("Server-Timing", "confirm;dur=30.00")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server, patch.object(sdk, "HTTPConnection", HTTPConnection):
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                client = self.client_for(edge_origin=f"http://127.0.0.1:{server.server_port}")
+                self.assertEqual(client.download(*self.args).read_bytes(), self.csv)
+            finally:
+                server.shutdown()
+                worker.join(timeout=5)
+        self.assertEqual([p for p, _ in requests], ["/v1/query", "/v1/confirm"])
+        self.assertEqual(requests[0][1], requests[1][1])
+        timings = client.last_timings
+        self.assertTrue(timings["reused_connection"])
+        self.assertEqual(timings["server_export_s"], 0.2)
+        self.assertEqual(timings["server_confirm_s"], 0.03)
+        for phase in ("query_s", "download_s", "confirm_s", "decrypt_s"):
+            self.assertGreaterEqual(timings[phase], 0)
+        client.download(*self.args)
+        self.assertEqual(client.last_timings, {"source": "cache"})
 
     def legacy_etf(self, symbol):
         prefix = sha256(b"dedicated-key").digest() + b"https://edge.example\0"

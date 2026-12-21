@@ -62,6 +62,27 @@ print(frame.head())
 
 默认缓存位于 `~/.cache/dataflow-l2/`，可用 `Level2(cache_dir="...")` 指定私有目录。付费缓存按密钥、服务地址和完整请求隔离，包含空结果；确认提交后存储的是可直接读取的压缩明细，请妥善保管。删除缓存、变更密钥或参数可能导致重新计费。下载收到加密结果后才确认；确认中断时，保留 `.pending` 并用原参数和原缓存重试。`Level2Error.status == 410` 表示预留已过期，再次调用可能重新查询。不要无限自动重试。
 
+## 交易日与批量续传（0.1.4 起）
+
+`download()`、`query()` 遇到全程休市的日期范围，在本地返回 `None` 或空 DataFrame，不联网、不计费。混合区间仍是一次查询，不拆分已缓存的请求。内置 2007–2026 年 XSHG 休市日历（与服务端 `exchange_calendars 4.13.4` 一致）；其他年份仅跳过周末，工作日交给服务端判断。
+
+```python
+# 调用时立即执行。下例最多 4 笔：两只证券 × 9 月 30 日、10 月 8 日两个交易日。
+results = client.download_batch(
+    symbols=["588080.SH", "600519.SH"],
+    start_date="2026-09-30", end_date="2026-10-08",
+    channel="quotes", fields=["wind_code", "time", "ex_code"],
+)
+for symbol, day, path in results:
+    print(symbol, day, path)  # 该交易日查询为空时 path 为 None
+```
+
+- 按交易日、证券输入顺序串行执行，重复代码只处理一次。每笔未缓存请求单独计费。整段下载与逐日下载的缓存键不同，不要对同一范围混用两种方式。
+- 遇错即停，异常备注标明证券与日期。保持密钥、缓存目录和查询参数不变，重新运行即可复用已完成的单日文件，优先恢复待确认回执。未收齐的单个文件需重下，不是字节级续传。
+- 查询和确认优先复用同一连接。`client.last_timings` 是当前线程最后一笔下载的本地诊断信息，不含密钥。`source` 为 `closed`、`cache`、`network` 或 `resume`。`query_s` 是等待响应头时间，`download_s` 包含接收及落盘，`confirm_s` 为确认往返，`decrypt_s` 为解密及保存。`server_*_s` 是服务端返回的分段秒数，已包含在客户端计时内，不要重复相加。
+
+需要在本地反复选列回测时，可安装 `pyarrow` 后用 `frame.to_parquet("ticks.parquet", engine="pyarrow", compression="zstd", index=False)` 保存上文的 DataFrame。该转换在本地执行，不再查询；网络交付和计费仍按原压缩 CSV。
+
 ## 刷新或清除本地缓存（0.1.2 起）
 
 只需要纠正一笔数据时，给原来的 `download()` 或 `query()` 加一次 `refresh=True`。新结果会替换该笔缓存，后续去掉这个参数即可复用。**每次主动刷新都可能重新扣量。** 下载失败时保留原文件。
