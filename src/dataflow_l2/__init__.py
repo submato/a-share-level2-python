@@ -4,7 +4,8 @@ import io
 import json
 import os
 import re
-from contextlib import contextmanager
+import warnings
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection
 from ipaddress import ip_address
@@ -137,6 +138,27 @@ def _decrypt(pending, result, size, key, ciphers):
     pending.unlink()
 
 
+def _generation(directory):
+    # Snapshot before waiting on the query lock. Unlike mtimes this also works
+    # for consecutive empty results on filesystems with coarse timestamps.
+    try:
+        return (directory / "generation").read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _published(directory, *, recovered):
+    token = (b"resume" if recovered else b"fresh") + os.urandom(16)
+    with _staging(directory) as part:
+        part.write_bytes(token)
+        part.replace(directory / "generation")
+
+
+def _warn_recovered():
+    warnings.warn("已恢复上次下载的确认，本次未重新查询。若仍需刷新，请再次传入 refresh=True，可能再次扣量。",
+                  RuntimeWarning, stacklevel=4)
+
+
 class Level2:
     def __init__(self, origin=_SITE, cache_dir=None, *, api_key=None, edge_origin=None, sample_client="sdk"):
         if sample_client not in ("sdk", "mcp", None):
@@ -236,72 +258,123 @@ class Level2:
         Retry with identical arguments and the same cache to resume a lost confirmation.
         A 410 means the 30-minute reservation expired; another call can issue a fresh query.
         """
+        with self._download(symbol, start_date, end_date, channel, fields, start_time, end_time, refresh) as path:
+            return path
+
+    @contextmanager
+    def _download(self, symbol, start_date, end_date, channel, fields, start_time, end_time, refresh):
         if type(refresh) is not bool:
             raise ValueError("refresh must be a bool")
         edge, prefix, tag = self._cache_scope(symbol)
         query = dict(symbol=symbol, start_date=start_date, end_date=end_date, channel=channel)
         options = dict(fields=fields, start_time=start_time, end_time=end_time)
         query.update({name: value for name, value in options.items() if value is not None})
-        body = json.dumps(query, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         root = self.cache / "v1"
-        directory = root / sha256(prefix + body).hexdigest()
+
+        def encode(name):
+            return json.dumps(dict(query, symbol=name), sort_keys=True, separators=(",", ":"),
+                              allow_nan=False).encode()
+
+        # Keep the original wire request. Only Shanghai ETFs share a cache key.
+        body = encode(symbol)
+        name = symbol.strip().upper()
+        aliases = []
+        if name.startswith(("51", "56", "58")) and not name.endswith(".BJ"):
+            code = name[:6]
+            aliases = [code, symbol, *(code + "." + suffix for suffix in
+                                       ("SZ", "sh", "sz", "Sh", "sH", "Sz", "sZ"))]
+            name = code + ".SH"
+        else:
+            name = symbol
+        directory = root / sha256(prefix + encode(name)).hexdigest()
+        before = _generation(directory) if refresh else None
+        with ExitStack() as locks:
+            # Always take the canonical lock first. Include existing v1 aliases
+            # so old pending receipts and paid results survive the upgrade.
+            locks.enter_context(_locked(directory))
+            directories = [directory]
+            for alias in aliases:
+                old = root / sha256(prefix + encode(alias)).hexdigest()
+                if old not in directories and old.is_dir() and not old.is_symlink():
+                    locks.enter_context(_locked(old))
+                    directories.append(old)
+            pending = []
+            for entry in directories:
+                marker = entry / tag
+                if not marker.exists():
+                    if (root / "cleared" / tag).exists():
+                        (entry / "result.csv.gz").unlink(missing_ok=True)
+                        (entry / "empty").unlink(missing_ok=True)
+                    marker.touch()
+                pending.extend(p for p in entry.iterdir() if p.suffix == ".pending")
+
+            current = _generation(directory)
+            joined = refresh and current is not None and before != current
+            if not pending and (not refresh or joined):
+                # Before 0.1.3 multiple spellings could each hold a result.
+                # Once a new result is published, never revive an older alias.
+                candidates = directories if current is None else [directory]
+                files = [d / f for d in candidates for f in ("result.csv.gz", "empty")
+                         if (d / f).is_file()]
+                if files:
+                    hit = max(files, key=lambda p: p.stat().st_mtime_ns)
+                    if joined and current.startswith(b"resume"):
+                        _warn_recovered()
+                    self.cache_hits["empty" if hit.name == "empty" else "download"] += 1
+                    yield None if hit.name == "empty" else hit
+                    return
+
+            if len(pending) > 1:
+                # Different legacy spellings could have separate reservations.
+                # Never confirm more than the one explicitly requested.
+                requested = root / sha256(prefix + body).hexdigest()
+                pending = [p for p in pending if p.parent == requested]
+                if len(pending) != 1:
+                    raise Level2Error("存在多笔待确认下载，请保留缓存，用原证券写法重试并核对历史扣量。")
+            path = self._fetch(edge, body, directory, pending[0] if pending else None)
+            _published(directory, recovered=bool(pending))
+            if pending and refresh:
+                _warn_recovered()
+            yield path
+
+    def _fetch(self, edge, body, directory, pending):
+        from cryptography.hazmat.primitives import ciphers
+
         result = directory / "result.csv.gz"
         empty = directory / "empty"
-        with _locked(directory):
-            marker = directory / tag
-            if not marker.exists():
-                if (root / "cleared" / tag).exists():
+        if pending is not None:
+            with pending.open("rb") as wire:
+                digest = sha256()
+                for chunk in iter(lambda: wire.read(_CHUNK), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != pending.stem.split(".")[-1]:
+                raise Level2Error("Corrupt pending result; cannot safely retry")
+        else:
+            with self._post(edge, "/v1/query", body) as response:
+                if response.status == 204:
+                    empty.touch()
                     result.unlink(missing_ok=True)
-                    empty.unlink(missing_ok=True)
-                marker.touch()
-
-            # A refresh may have left both an old result and a new receipt to
-            # recover. Always resume confirmation before serving the old file.
-            existing = [p for p in directory.iterdir() if p.suffix == ".pending"]
-            if not existing and not refresh:
-                if result.is_file():
-                    self.cache_hits["download"] += 1
-                    return result
-                if empty.is_file():
-                    self.cache_hits["empty"] += 1
                     return None
+                pending = _receive(response, directory)
 
-            from cryptography.hazmat.primitives import ciphers
-
-            if existing:
-                pending, = existing  # Fail closed if the cache is ambiguous.
-                with pending.open("rb") as wire:
-                    digest = sha256()
-                    for chunk in iter(lambda: wire.read(_CHUNK), b""):
-                        digest.update(chunk)
-                if digest.hexdigest() != pending.stem.split(".")[-1]:
-                    raise Level2Error("Corrupt pending result; cannot safely retry")
-            else:
-                with self._post(edge, "/v1/query", body) as response:
-                    if response.status == 204:
-                        empty.touch()
-                        result.unlink(missing_ok=True)
-                        return None
-                    pending = _receive(response, directory)
-
-            request_id, size, checksum = pending.stem.split(".")
-            if not re.fullmatch(_REQUEST_ID, request_id) or pending.stat().st_size != int(size) + 28:
-                raise Level2Error("Invalid pending result; cannot safely retry")
-            confirmation = json.dumps({"request_id": request_id, "sha256": checksum}).encode()
-            try:
-                with self._post(edge, "/v1/confirm", confirmation) as response:
-                    receipt = json.loads(response.read(65536))
-            except Level2Error as exc:
-                if exc.status == 410:
-                    pending.unlink()
-                raise
-            if (not isinstance(receipt, dict) or type(receipt.get("bytes")) is not int
-                    or receipt["bytes"] != int(size) or not isinstance(receipt.get("key"), str)
-                    or not re.fullmatch(r"[0-9a-fA-F]{64}", receipt["key"])):
-                raise Level2Error("Invalid confirmation receipt")
-            _decrypt(pending, result, int(size), bytes.fromhex(receipt["key"]), ciphers)
-            empty.unlink(missing_ok=True)
-            return result
+        request_id, size, checksum = pending.stem.split(".")
+        if not re.fullmatch(_REQUEST_ID, request_id) or pending.stat().st_size != int(size) + 28:
+            raise Level2Error("Invalid pending result; cannot safely retry")
+        confirmation = json.dumps({"request_id": request_id, "sha256": checksum}).encode()
+        try:
+            with self._post(edge, "/v1/confirm", confirmation) as response:
+                receipt = json.loads(response.read(65536))
+        except Level2Error as exc:
+            if exc.status == 410:
+                pending.unlink()
+            raise
+        if (not isinstance(receipt, dict) or type(receipt.get("bytes")) is not int
+                or receipt["bytes"] != int(size) or not isinstance(receipt.get("key"), str)
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", receipt["key"])):
+            raise Level2Error("Invalid confirmation receipt")
+        _decrypt(pending, result, int(size), bytes.fromhex(receipt["key"]), ciphers)
+        empty.unlink(missing_ok=True)
+        return result
 
     def query(self, symbol, start_date, end_date, channel="trades", *,
               fields=None, start_time=None, end_time=None, refresh=False):
@@ -309,8 +382,12 @@ class Level2:
         # Fail before any billable request when the optional dependency is missing.
         import pandas as pd
 
-        path = self.download(symbol, start_date, end_date, channel,
-                             fields=fields, start_time=start_time, end_time=end_time, refresh=refresh)
+        # Keep the query lock until pandas finishes opening and reading the file.
+        with self._download(symbol, start_date, end_date, channel, fields, start_time, end_time, refresh) as path:
+            return self._frame(pd, path, fields)
+
+    @staticmethod
+    def _frame(pd, path, fields):
         if path is None:
             return pd.DataFrame(columns=fields)
         text = ("万得代码", "交易所代码", "自然日", "时间", "成交代码", "委托代码", "BS标志",

@@ -8,7 +8,7 @@ from http.client import HTTPResponse
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import Mock, patch
 
 from cryptography.exceptions import InvalidTag
@@ -68,6 +68,98 @@ class Level2DownloadTests(TestCase):
 
     def paths(self):
         return [call.args[1] for call in self.connection.request.call_args_list]
+
+    def legacy_etf(self, symbol):
+        prefix = sha256(b"dedicated-key").digest() + b"https://edge.example\0"
+        query = dict(symbol=symbol, start_date=self.args[1], end_date=self.args[2], channel="quotes")
+        body = json.dumps(query, sort_keys=True, separators=(",", ":")).encode()
+        directory = self.cache / "v1" / sha256(prefix + body).hexdigest()
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def test_etf_aliases_share_results_and_refresh_supersedes_legacy_empty(self):
+        dates = (*self.args[1:], "quotes")
+        old = self.legacy_etf("588080.SZ")
+        (old / "empty").touch()
+        client = self.client_for()
+        self.assertIsNone(client.download("588080", *dates))
+        self.assertEqual(self.paths(), [])
+        self.connection.getresponse.side_effect = [
+            self.query(), response(body=self.receipt), response(204), response(204),
+        ]
+        path = client.download("588080.sz", *dates, refresh=True)
+        self.assertEqual(json.loads(self.connection.request.call_args_list[0].args[2])["symbol"], "588080.sz")
+        for code in ("588080", "588080.SH", "588080.SZ", "588080.sh"):
+            self.assertEqual(self.client_for().download(code, *dates), path)
+        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm"])
+        self.assertIsNone(client.download("588080.SH", *dates, refresh=True))
+        self.assertIsNone(client.download("588080.SZ", *dates))
+        self.assertIsNone(client.download("588080.BJ", *dates))
+        self.assertEqual(self.paths().count("/v1/query"), 3)
+
+    def test_legacy_alias_pending_recovered_with_warning_then_refresh_is_explicit(self):
+        old = self.legacy_etf("588080.SZ")
+        pending = sdk._receive(self.query(), old)
+        dates = (*self.args[1:], "quotes")
+        self.connection.getresponse.side_effect = [response(body=self.receipt), response(204)]
+        with self.assertWarnsRegex(RuntimeWarning, "本次未重新查询"):
+            path = self.client_for().download("588080.SH", *dates, refresh=True)
+        self.assertFalse(pending.exists())
+        self.assertEqual(path.read_bytes(), self.csv)
+        self.assertEqual(self.client_for().download("588080.SZ", *dates), path)
+        self.assertEqual(self.paths(), ["/v1/confirm"])
+        self.assertIsNone(self.client_for().download("588080", *dates, refresh=True))
+        self.assertEqual(self.paths(), ["/v1/confirm", "/v1/query"])
+
+    def test_overlapping_refreshes_share_one_query_including_empty(self):
+        lock = sdk._locked
+        codes = ("588080.SZ", "588080", "588080.SH")
+        self.connection.getresponse.side_effect = [self.query(), response(body=self.receipt), response(204)]
+        for empty in (False, True):
+            ready = Barrier(len(codes))
+
+            def synchronized(directory):
+                ready.wait(timeout=5)  # All callers took their pre-lock snapshot.
+                return lock(directory)
+
+            def fetch(code):
+                return self.client_for().download(code, *self.args[1:], refresh=True)
+
+            with patch.object(sdk, "_locked", synchronized), ThreadPoolExecutor(max_workers=3) as pool:
+                paths = list(pool.map(fetch, codes))
+            self.assertEqual(len(set(paths)), 1)
+            self.assertEqual(paths[0] is None, empty)
+        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm", "/v1/query"])
+
+    def test_clear_waits_for_dataframe_read(self):
+        import pandas as pd
+
+        reading, release, clearing = Event(), Event(), Event()
+        read, lock = pd.read_csv, sdk._locked
+        self.connection.getresponse.side_effect = [self.query(), response(body=self.receipt)]
+
+        def pause(*args, **kwargs):
+            reading.set()
+            self.assertTrue(release.wait(timeout=5))
+            return read(*args, **kwargs)
+
+        def entering(directory):
+            clearing.set()
+            return lock(directory)
+
+        with patch.object(pd, "read_csv", pause), ThreadPoolExecutor(max_workers=2) as pool:
+            frame = pool.submit(self.client_for().query, "588080.SH", *self.args[1:])
+            self.assertTrue(reading.wait(timeout=5))
+            with patch.object(sdk, "_locked", entering):
+                clear = pool.submit(self.client_for().clear_cache, "588080")
+                try:
+                    self.assertTrue(clearing.wait(timeout=5))
+                    self.assertFalse(clear.done())
+                finally:
+                    release.set()
+                self.assertEqual(frame.result(timeout=5).loc[0, "price"], 1520)
+                self.assertEqual(clear.result(timeout=5), 1)
+        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm"])
 
     def test_refresh_replaces_empty_and_nonempty_without_changing_request(self):
         client = self.client_for()
@@ -129,7 +221,8 @@ class Level2DownloadTests(TestCase):
         for other in others:
             other.download("588080.SH", *dates)
         self.assertEqual(self.paths(), before)
-        self.assertEqual(client.download("588080.SH", *dates, refresh=True).read_bytes(), self.csv)
+        with self.assertWarnsRegex(RuntimeWarning, "本次未重新查询"):
+            self.assertEqual(client.download("588080.SH", *dates, refresh=True).read_bytes(), self.csv)
         self.assertEqual(self.paths(), before + ["/v1/confirm"])
 
     def test_unlabelled_v1_results_are_invalidated_only_for_cleared_symbol(self):

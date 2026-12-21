@@ -1,6 +1,7 @@
 import gzip
 import json
 import os
+from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -82,7 +83,7 @@ class Samples(TestCase):
         path = self.cache / "test.csv.gz"
         path.write_bytes(gzip.compress(b"ex_code,time,trade_id\n000001,093000000,9007199254740993\n"))
         args = ("000001.SZ", "2025-01-02", "2025-01-02")
-        with patch.object(self.client, "download", side_effect=[path, None]):
+        with patch.object(self.client, "_download", side_effect=[nullcontext(path), nullcontext(None)]):
             frame = self.client.query(*args)
             self.assertEqual(frame.loc[0, "ex_code"], "000001")
             self.assertEqual(frame.loc[0, "time"], "093000000")
