@@ -69,6 +69,96 @@ class Level2DownloadTests(TestCase):
     def paths(self):
         return [call.args[1] for call in self.connection.request.call_args_list]
 
+    def test_refresh_replaces_empty_and_nonempty_without_changing_request(self):
+        client = self.client_for()
+        self.connection.getresponse.side_effect = [
+            response(204), self.query(), response(body=self.receipt), response(204),
+        ]
+        self.assertIsNone(client.download(*self.args))
+        frame = client.query(*self.args, refresh=True)
+        self.assertEqual(frame.loc[0, "price"], 1520)
+        path = client.download(*self.args)
+        self.assertFalse((path.parent / "empty").exists())
+        self.assertIsNone(client.download(*self.args, refresh=True))
+        self.assertFalse(path.exists())
+        self.assertIsNone(client.download(*self.args))
+        self.assertEqual(self.paths(), ["/v1/query", "/v1/query", "/v1/confirm", "/v1/query"])
+        bodies = {c.args[2] for c in self.connection.request.call_args_list if c.args[1] == "/v1/query"}
+        self.assertEqual(len(bodies), 1)
+        self.assertNotIn("refresh", json.loads(bodies.pop()))
+
+    def test_failed_refresh_preserves_old_file_and_resumes_pending_first(self):
+        client = self.client_for()
+        self.connection.getresponse.side_effect = [
+            self.query(), response(body=self.receipt), response(503),
+            self.query(), TimeoutError(), response(body=self.receipt),
+        ]
+        path = client.download(*self.args)
+        path.write_bytes(b"previous")
+        with self.assertRaises(sdk.Level2Error):
+            client.download(*self.args, refresh=True)
+        self.assertEqual(client.download(*self.args).read_bytes(), b"previous")
+        with self.assertRaises(TimeoutError):
+            client.download(*self.args, refresh=True)
+        self.assertEqual(path.read_bytes(), b"previous")
+        self.assertEqual(self.client_for().download(*self.args).read_bytes(), self.csv)
+        self.assertEqual(self.paths()[-3:], ["/v1/query", "/v1/confirm", "/v1/confirm"])
+
+    def test_clear_is_offline_and_scoped_including_etf_aliases(self):
+        client = self.client_for()
+        others = [self.client_for(api_key="other"), self.client_for(edge_origin="https://other.example")]
+        self.connection.getresponse.side_effect = [
+            self.query(), response(body=self.receipt), *[response(204) for _ in range(5)],
+            self.query(), TimeoutError(), response(body=self.receipt),
+        ]
+        dates = self.args[1:]
+        path = client.download("588080.SH", *dates)
+        client.download("588080", *dates, fields=["time"])
+        client.download("588080.SZ", *dates, channel="quotes")
+        client.download(*self.args)
+        for other in others:
+            other.download("588080.SH", *dates)
+        with self.assertRaises(TimeoutError):
+            client.download("588080.SH", *dates, refresh=True)
+        before = self.paths()
+        self.assertEqual(client.clear_cache(symbol="588080.sh"), 3)
+        self.assertEqual(client.clear_cache("588080"), 0)
+        self.assertFalse(path.exists())
+        self.assertTrue(list(path.parent.glob("*.pending")))
+        client.download(*self.args)
+        for other in others:
+            other.download("588080.SH", *dates)
+        self.assertEqual(self.paths(), before)
+        self.assertEqual(client.download("588080.SH", *dates, refresh=True).read_bytes(), self.csv)
+        self.assertEqual(self.paths(), before + ["/v1/confirm"])
+
+    def test_unlabelled_v1_results_are_invalidated_only_for_cleared_symbol(self):
+        client = self.client_for()
+        prefix = sha256(b"dedicated-key").digest() + b"https://edge.example\0"
+        for symbol in ("588080.SH", "600519.SH"):
+            query = dict(symbol=symbol, start_date=self.args[1], end_date=self.args[2], channel="trades")
+            body = json.dumps(query, sort_keys=True, separators=(",", ":")).encode()
+            directory = self.cache / "v1" / sha256(prefix + body).hexdigest()
+            directory.mkdir(parents=True)
+            (directory / "result.csv.gz").write_bytes(b"old")
+        self.assertEqual(client.clear_cache("588080"), 0)
+        self.assertEqual(client.download(*self.args).read_bytes(), b"old")
+        self.assertEqual(self.paths(), [])
+        self.connection.getresponse.side_effect = [self.query(), response(body=self.receipt)]
+        for _ in range(2):
+            self.assertEqual(self.client_for().download("588080.SH", *self.args[1:]).read_bytes(), self.csv)
+        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm"])
+        self.assertEqual(client.clear_cache("600519"), 1)
+
+    def test_invalid_cache_options_never_send_a_paid_query(self):
+        client = self.client_for()
+        with self.assertRaises(ValueError):
+            client.download(*self.args, refresh="false")
+        for invalid in (None, "", "*", "../600519.SH"):
+            with self.assertRaises(ValueError):
+                client.clear_cache(invalid)
+        self.assertEqual(self.paths(), [])
+
     def test_exact_wire_contract_and_persistent_cache(self):
         self.connection.getresponse.side_effect = [self.query(), response(body=self.receipt)]
         options = dict(fields=["price", "time"], start_time="09:30:00", end_time="11:30:00")

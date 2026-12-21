@@ -30,7 +30,21 @@ class Samples(TestCase):
         self.assertEqual(len(rows), 100)
         self.assertEqual(rows[0], {"code": "000001", "time": "093000000", "note": "a,b"})
         self.assertEqual(sdk.Level2(cache_dir=self.cache, api_key="unused").sample_trades(), rows)
-        self.get.assert_called_once_with(URL, timeout=15)
+        self.get.assert_called_once_with(URL + "?client=sdk", timeout=15)
+
+    def test_only_cold_public_reads_have_a_client_label(self):
+        with self.assertRaises(ValueError):
+            sdk.Level2(sample_client="private")
+        self.get.return_value = BytesIO(CSV)
+        sdk.Level2(cache_dir=self.cache, sample_client="mcp").sample_trades()
+        self.get.assert_called_once_with(URL + "?client=mcp", timeout=15)
+        self.get.side_effect = AssertionError("cache hit must stay offline")
+        self.client.sample_trades()
+        self.assertEqual(self.client.cache_hits, {"sample": 1, "download": 0, "empty": 0})
+        with TemporaryDirectory() as cache:
+            self.get.side_effect = [BytesIO(CSV)]
+            sdk.Level2(cache_dir=cache, sample_client=None).sample_trades()
+            self.get.assert_called_with(URL, timeout=15)
 
     def test_repair_cache_and_separate_samples_by_origin(self):
         self.get.side_effect = [BytesIO(CSV) for _ in range(3)]

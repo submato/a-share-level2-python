@@ -138,7 +138,11 @@ def _decrypt(pending, result, size, key, ciphers):
 
 
 class Level2:
-    def __init__(self, origin=_SITE, cache_dir=None, *, api_key=None, edge_origin=None):
+    def __init__(self, origin=_SITE, cache_dir=None, *, api_key=None, edge_origin=None, sample_client="sdk"):
+        if sample_client not in ("sdk", "mcp", None):
+            raise ValueError("sample_client must be sdk, mcp or None")
+        self._sample_client = sample_client if origin.rstrip("/") == _SITE else None
+        self.cache_hits = {"sample": 0, "download": 0, "empty": 0}
         self._samples = origin.rstrip("/") + "/products/level2/api/sample"
         self.base = self._samples + "/v2"
         self.cache = Path(cache_dir) if cache_dir else Path.home() / ".cache" / "dataflow-l2"
@@ -174,34 +178,96 @@ class Level2:
         finally:
             connection.close()
 
-    def download(self, symbol, start_date, end_date, channel="trades", *,
-                 fields=None, start_time=None, end_time=None) -> Optional[Path]:
-        """Return a cached .csv.gz Path for pandas.read_csv, or None for an empty query.
-
-        Retry with identical arguments and the same cache to resume a lost confirmation.
-        A 410 means the 30-minute reservation expired; another call can issue a fresh query.
-        """
+    def _cache_scope(self, symbol):
         edge = _edge_url(self._edge)
         if not self._key or not re.fullmatch(r"[!-~]+", self._key):
             raise ValueError("Set LEVEL2_API_KEY to the dedicated API key")
+        name = symbol.strip().upper() if isinstance(symbol, str) else ""
+        if not re.fullmatch(r"[0-9]{6}(?:\.(?:SH|SZ|BJ))?|DEMO\.SZ", name):
+            raise ValueError("Invalid symbol")
+        code, _, venue = name.partition(".")
+        if code.startswith(("51", "56", "58")) and venue != "BJ":
+            venue = "SH"  # The service combines both Shanghai ETF feeds.
+        if not venue:
+            if code.startswith(("5", "6", "900")):
+                venue = "SH"
+            elif code.startswith(("0", "1", "2", "3")):
+                venue = "SZ"
+            elif code.startswith(("4", "8", "92")):
+                venue = "BJ"
+            else:
+                raise ValueError("Specify the market suffix")
+        scope = f"{edge.scheme}://{edge.netloc.lower()}".encode()
+        prefix = sha256(self._key.encode()).digest() + scope + b"\0"
+        tag = "symbol-" + sha256(prefix + f"{code}.{venue}".encode()).hexdigest()
+        return edge, prefix, tag
+
+    def clear_cache(self, symbol: str) -> int:
+        """Clear this key and endpoint's paid results for a symbol, without a request.
+
+        Return the number of entries removed immediately. Unlabelled legacy entries
+        are invalidated on next access. Pending confirmations are always preserved.
+        """
+        _, _, tag = self._cache_scope(symbol)
+        root = self.cache / "v1"
+        # Legacy directory names hash the full query, so they cannot be enumerated
+        # by symbol. Mark this scope only; never guess ownership from CSV contents.
+        cleared = root / "cleared"
+        cleared.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (cleared / tag).touch()
+        removed = 0
+        for marker in root.glob(f"*/{tag}"):
+            directory = marker.parent
+            if directory.is_symlink() or not re.fullmatch(r"[0-9a-f]{64}", directory.name):
+                continue
+            with _locked(directory):
+                result, empty = directory / "result.csv.gz", directory / "empty"
+                if result.is_file() or empty.is_file():
+                    result.unlink(missing_ok=True)
+                    empty.unlink(missing_ok=True)
+                    removed += 1
+        return removed
+
+    def download(self, symbol, start_date, end_date, channel="trades", *,
+                 fields=None, start_time=None, end_time=None, refresh=False) -> Optional[Path]:
+        """Return a cached .csv.gz Path for pandas.read_csv, or None for an empty query.
+
+        refresh=True bypasses completed results and may consume traffic again.
+        Retry with identical arguments and the same cache to resume a lost confirmation.
+        A 410 means the 30-minute reservation expired; another call can issue a fresh query.
+        """
+        if type(refresh) is not bool:
+            raise ValueError("refresh must be a bool")
+        edge, prefix, tag = self._cache_scope(symbol)
         query = dict(symbol=symbol, start_date=start_date, end_date=end_date, channel=channel)
         options = dict(fields=fields, start_time=start_time, end_time=end_time)
         query.update({name: value for name, value in options.items() if value is not None})
         body = json.dumps(query, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-        scope = f"{edge.scheme}://{edge.netloc.lower()}".encode()
-        identity = sha256(self._key.encode()).digest() + scope + b"\0" + body
-        directory = self.cache / "v1" / sha256(identity).hexdigest()
+        root = self.cache / "v1"
+        directory = root / sha256(prefix + body).hexdigest()
         result = directory / "result.csv.gz"
         empty = directory / "empty"
         with _locked(directory):
-            if result.is_file():
-                return result
-            if empty.is_file():
-                return None
+            marker = directory / tag
+            if not marker.exists():
+                if (root / "cleared" / tag).exists():
+                    result.unlink(missing_ok=True)
+                    empty.unlink(missing_ok=True)
+                marker.touch()
+
+            # A refresh may have left both an old result and a new receipt to
+            # recover. Always resume confirmation before serving the old file.
+            existing = [p for p in directory.iterdir() if p.suffix == ".pending"]
+            if not existing and not refresh:
+                if result.is_file():
+                    self.cache_hits["download"] += 1
+                    return result
+                if empty.is_file():
+                    self.cache_hits["empty"] += 1
+                    return None
 
             from cryptography.hazmat.primitives import ciphers
 
-            existing = [p for p in directory.iterdir() if p.suffix == ".pending"]
             if existing:
                 pending, = existing  # Fail closed if the cache is ambiguous.
                 with pending.open("rb") as wire:
@@ -214,6 +280,7 @@ class Level2:
                 with self._post(edge, "/v1/query", body) as response:
                     if response.status == 204:
                         empty.touch()
+                        result.unlink(missing_ok=True)
                         return None
                     pending = _receive(response, directory)
 
@@ -233,16 +300,17 @@ class Level2:
                     or not re.fullmatch(r"[0-9a-fA-F]{64}", receipt["key"])):
                 raise Level2Error("Invalid confirmation receipt")
             _decrypt(pending, result, int(size), bytes.fromhex(receipt["key"]), ciphers)
+            empty.unlink(missing_ok=True)
             return result
 
     def query(self, symbol, start_date, end_date, channel="trades", *,
-              fields=None, start_time=None, end_time=None):
-        """Read the same cached download as a DataFrame, keeping dates and ticks as text."""
+              fields=None, start_time=None, end_time=None, refresh=False):
+        """Read a DataFrame. As with download(), refresh=True may consume traffic again."""
         # Fail before any billable request when the optional dependency is missing.
         import pandas as pd
 
         path = self.download(symbol, start_date, end_date, channel,
-                             fields=fields, start_time=start_time, end_time=end_time)
+                             fields=fields, start_time=start_time, end_time=end_time, refresh=refresh)
         if path is None:
             return pd.DataFrame(columns=fields)
         text = ("万得代码", "交易所代码", "自然日", "时间", "成交代码", "委托代码", "BS标志",
@@ -275,9 +343,15 @@ class Level2:
         directory = self.cache / "samples" / file.stem
         with _locked(directory):
             try:
-                return decode(file.read_bytes())
+                result = decode(file.read_bytes())
             except (FileNotFoundError, ValueError):
                 pass
+            else:
+                self.cache_hits["sample"] += 1
+                return result
+            # Label only existing public GETs. Never change cache keys or send a cache hit.
+            if self._sample_client:
+                url += "?client=" + self._sample_client
             with urlopen(url, timeout=15) as response:
                 payload = response.read(_MAX_SAMPLE_BYTES + 1)
             if len(payload) > _MAX_SAMPLE_BYTES:
