@@ -6,21 +6,21 @@
 
 ## 安装
 
-Python 3.11+。在独立虚拟环境中从 [PyPI](https://pypi.org/project/dataflow-l2/) 安装：
+Python 3.11+。**旧版收费查询接口已停用，请升级到 0.1.5 或更高版本。** 在独立虚拟环境中从 [PyPI](https://pypi.org/project/dataflow-l2/) 安装或升级：
 
 ```sh
-python -m pip install dataflow-l2
+python -m pip install -U "dataflow-l2>=0.1.5"
 ```
 
-读取免费样例不需要第三方运行依赖。按需安装扩展：
+升级后重启 Python 进程或 Notebook 内核。原有查询代码、API Key 和缓存目录不用改。基础安装包含 `pyarrow>=18`。免费试读无需密钥，也不需要以下扩展：
 
-- 付费下载：`python -m pip install "dataflow-l2[paid]"`（含 cryptography）。
-- 使用 `query()` 返回 DataFrame：`python -m pip install "dataflow-l2[pandas]"`（含 cryptography 和 pandas）。
+- 付费下载：`python -m pip install -U "dataflow-l2[paid]"`（含 cryptography）。
+- 使用 `query()` 返回 DataFrame：`python -m pip install -U "dataflow-l2[pandas]"`（含 cryptography 和 pandas）。
 
 需要给 AI 客户端接入 stdio 工具时，可一次安装 [MCP 服务](https://github.com/submato/a-share-level2-mcp) 和 SDK：
 
 ```sh
-python -m pip install dataflow-l2-mcp
+python -m pip install -U dataflow-l2-mcp "dataflow-l2[paid]>=0.1.5"
 ```
 
 ## 免费试读，无需密钥
@@ -60,6 +60,16 @@ print(frame.head())
 
 `channel` 可选 `trades`、`orders`、`quotes`。字段、日期可用性以服务端为准。`fields` 和起止时间可省略；缩小**查询条件**可以减少下载量，`head()` 只影响本地展示。大区间建议按月使用 `download()`。
 
+### 交付格式与计费（0.1.5 起）
+
+收费查询使用 `POST /v2/query`，确认仍使用 `POST /v1/confirm`。SDK 不会退回旧版查询接口。部分查询改用 Parquet，可能缩短下载时间、减少流量；小结果和部分 ETF 等仍可能使用 CSV.gz。**按服务端实际交付的文件字节数扣量**，与本地导出的文件大小无关。并非所有查询都会提速或节省流量。
+
+- `query()` 直接读取已验证的 Parquet 或压缩 CSV。保留返回列顺序，`date` 为字符串，`time` 为九位文本（如 `093000000`），成交和委托编号使用可空的 `UInt64`。
+- `download()` 仍返回 `.csv.gz` 路径。若交付的是 Parquet，SDK 在本机分批转换并缓存 CSV，两份文件都会占用磁盘。使用相同参数和缓存调用两个方法，无需再查一次。若本地转换中断，请保留缓存，解决磁盘等问题后用原参数重试；即使重试 `download(refresh=True)`，也会先恢复未完成的转换并发出提醒。
+- 升级后可继续使用旧缓存和待确认文件，不必清空缓存。若只想另存 DataFrame，执行 `frame.to_parquet("ticks.parquet", index=False)` 即可，不会联网。
+- 成功收货后，`client.last_timings` 中的 `delivery_format` 和 `confirmed_bytes` 是交付格式和回执确认的字节数。`source="resume"` 指原订单恢复确认，不能按新订单重复统计。缓存命中不产生新回执。
+- 遇到未受理的并发限制时，`Level2Error.retry_after` 给出建议等待秒数。SDK 不会自动重发收费查询。
+
 默认缓存位于 `~/.cache/dataflow-l2/`，可用 `Level2(cache_dir="...")` 指定私有目录。付费缓存按密钥、服务地址和完整请求隔离，包含空结果；确认提交后存储的是可直接读取的压缩明细，请妥善保管。删除缓存、变更密钥或参数可能导致重新计费。下载收到加密结果后才确认；确认中断时，保留 `.pending` 并用原参数和原缓存重试。`Level2Error.status == 410` 表示预留已过期，再次调用可能重新查询。不要无限自动重试。
 
 ## 交易日与批量续传（0.1.4 起）
@@ -81,11 +91,9 @@ for symbol, day, path in results:
 - 遇错即停，异常备注标明证券与日期。保持密钥、缓存目录和查询参数不变，重新运行即可复用已完成的单日文件，优先恢复待确认回执。未收齐的单个文件需重下，不是字节级续传。
 - 查询和确认优先复用同一连接。`client.last_timings` 是当前线程最后一笔下载的本地诊断信息，不含密钥。`source` 为 `closed`、`cache`、`network` 或 `resume`。`query_s` 是等待响应头时间，`download_s` 包含接收及落盘，`confirm_s` 为确认往返，`decrypt_s` 为解密及保存。`server_*_s` 是服务端返回的分段秒数，已包含在客户端计时内，不要重复相加。
 
-需要在本地反复选列回测时，可安装 `pyarrow` 后用 `frame.to_parquet("ticks.parquet", engine="pyarrow", compression="zstd", index=False)` 保存上文的 DataFrame。该转换在本地执行，不再查询；网络交付和计费仍按原压缩 CSV。
-
 ## 刷新或清除本地缓存（0.1.2 起）
 
-只需要纠正一笔数据时，给原来的 `download()` 或 `query()` 加一次 `refresh=True`。新结果会替换该笔缓存，后续去掉这个参数即可复用。**每次主动刷新都可能重新扣量。** 下载失败时保留原文件。
+只需要纠正一笔数据时，给原来的 `download()` 或 `query()` 加一次 `refresh=True`。新结果会替换该笔缓存，后续去掉这个参数即可复用。**每次主动刷新都可能重新扣量。** 新交付通过验证前保留原文件；验证通过后，旧的 CSV 导出会随之失效。
 
 从 0.1.3 开始，沪市 ETF（51、56、58 开头）的纯数字、`.SH`、`.SZ` 在其他参数相同时共享缓存。升级会复用已有结果，不会自动重下旧文件。如果有待确认的下载，刷新会先恢复确认、返回该笔结果并发出 `RuntimeWarning`，不会再发一笔查询。仍需新数据时再显式刷新一次。
 
@@ -107,7 +115,7 @@ path = client.download("588080.SH", "2026-12-04", "2026-12-04",
 ```sh
 uv venv --python 3.12
 uv build --out-dir dist
-uv pip install dist/*.whl 'cryptography>=42' 'pandas>=2'
+uv pip install dist/dataflow_l2-0.1.5-*.whl 'cryptography>=42' 'pandas>=2'
 .venv/bin/python -m unittest discover -s tests -v
 ```
 

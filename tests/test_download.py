@@ -1,3 +1,4 @@
+import csv
 import gzip
 import json
 import os
@@ -10,11 +11,15 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Thread
+from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import pandas as pd
+import pyarrow as pa
+import pyarrow.csv as arrow_csv
+import pyarrow.parquet as pq
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from unittest import TestCase
 
 import dataflow_l2 as sdk
 
@@ -70,6 +75,197 @@ class Level2DownloadTests(TestCase):
     def paths(self):
         return [call.args[1] for call in self.connection.request.call_args_list]
 
+    @staticmethod
+    def parquet(**columns):
+        sink = BytesIO()
+        pq.write_table(pa.table(columns), sink, compression="zstd")
+        return sink.getvalue()
+
+    def delivery(self, payload, hint="csv.gz"):
+        key = AESGCM.generate_key(bit_length=256)
+        nonce = os.urandom(12)
+        wire = nonce + AESGCM(key).encrypt(nonce, payload, None)
+        query = self.query(wire, **{"Content-Length": len(wire), "X-Result-Bytes": len(payload),
+                                    "X-Result-Format": hint})
+        return query, response(body={"key": key.hex(), "bytes": len(payload)})
+
+    def test_query_busy_exposes_retry_delay_without_replaying_post(self):
+        self.connection.getresponse.side_effect = [
+            response(429, {"code": "query_busy", "retry_after": 17}),
+            response(429, {"code": "other", "retry_after": 17}),
+        ]
+        client = self.client_for()
+        with self.assertRaisesRegex(sdk.Level2Error, "未扣量") as caught:
+            client.download(*self.args)
+        self.assertEqual(caught.exception.retry_after, 17)
+        self.assertEqual(self.paths(), ["/v2/query"])
+        with self.assertRaises(sdk.Level2Error) as caught:
+            client.download(*self.args)
+        self.assertIsNone(caught.exception.retry_after)
+
+    def test_parquet_direct_read_matches_gzip_types_and_export_without_requery(self):
+        ids = pa.array([2**64 - 1, None, 2**53 + 1], type=pa.uint64())
+        columns = dict(time=pa.array([93000123, 100000000, None], type=pa.uint32()),
+                       date=[20250303, 20250303, 20250304],
+                       ex_code=["000001"] * 3, bs_flag=["B", "NA", ""],
+                       price=pa.array([1520, 1521, 1522], type=pa.int32()),
+                       **dict.fromkeys(("trade_id", "order_id", "ex_order_id",
+                                        "ask_order_id", "bid_order_id"), ids))
+        payload = self.parquet(**columns)
+        self.connection.getresponse.side_effect = self.delivery(payload)
+        client = self.client_for()
+        with patch.object(pd, "read_csv", side_effect=AssertionError("expected direct Parquet read")):
+            frame = client.query(*self.args)
+        self.assertEqual(client.last_timings["confirmed_bytes"], len(payload))
+        self.assertEqual(client.last_timings["delivery_format"], "parquet")
+        self.assertEqual(list(frame), list(columns))
+        self.assertEqual(frame.loc[0, "time"], "093000123")
+        self.assertEqual(frame.loc[0, "date"], "20250303")
+        self.assertEqual(frame.loc[0, "ex_code"], "000001")
+        self.assertEqual(frame.loc[1, "bs_flag"], "NA")
+        self.assertTrue(pd.isna(frame.loc[2, "bs_flag"]))
+        self.assertTrue(pd.isna(frame.loc[2, "time"]))
+        for name in list(columns)[5:]:
+            self.assertEqual(str(frame[name].dtype), "UInt64")
+            self.assertEqual(int(frame[name][0]), 2**64 - 1)
+            self.assertTrue(pd.isna(frame[name][1]))
+            self.assertEqual(int(frame[name][2]), 2**53 + 1)
+        raw, = self.cache.rglob("*.parquet")
+        self.assertEqual(raw.read_bytes(), payload)
+        self.assertFalse(list(self.cache.rglob("*.gz")))
+        path = self.client_for().download(*self.args)
+        self.assertEqual(path.suffixes, [".csv", ".gz"])
+        with gzip.open(path, "rt", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(list(rows[0]), list(columns))
+        self.assertEqual(rows[0]["time"], "093000123")
+        self.assertEqual(rows[0]["trade_id"], str(2**64 - 1))
+        self.assertEqual(rows[1]["trade_id"], "")
+        self.assertEqual(rows[2]["time"], "")
+        with patch.object(pd, "read_csv", side_effect=AssertionError("CSV must not shadow Parquet")):
+            pd.testing.assert_frame_equal(frame, client.query(*self.args))
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"])
+        # Same content as a directly delivered gzip, despite misleading format headers.
+        self.connection.getresponse.side_effect = self.delivery(path.read_bytes(), hint="parquet")
+        pd.testing.assert_frame_equal(frame, client.query(*self.args, refresh=True))
+        self.assertFalse(raw.exists())
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"] * 2)
+
+    def test_public_prefix_and_parquet_lost_confirmation_only_retries_receipt(self):
+        query, receipt = self.delivery(self.parquet(time=[93000000]))
+        self.connection.getresponse.side_effect = [query, TimeoutError(), receipt]
+        client = self.client_for(edge_origin="https://level2.dataflowserver.org")
+        with self.assertRaises(TimeoutError):
+            client.query(*self.args)
+        pending, = self.cache.rglob("*.pending")
+        with self.assertWarnsRegex(RuntimeWarning, "本次未重新查询"):
+            path = client.download(*self.args, refresh=True)
+        self.assertFalse(pending.exists())
+        self.assertEqual(client.query(*self.args).loc[0, "time"], "093000000")
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.paths(), ["/level2/v2/query", "/level2/v1/confirm", "/level2/v1/confirm"])
+        _, first, retry = self.connection.request.call_args_list
+        self.assertEqual(first, retry)
+
+    def test_old_gzip_cache_then_parquet_refresh_invalidates_each_old_export(self):
+        old = self.legacy_etf("588080.SH") / "result.csv.gz"
+        old.write_bytes(self.csv)
+        args = ("588080.SH", *self.args[1:], "quotes")
+        client = self.client_for()
+        self.assertEqual(client.query(*args).loc[0, "price"], 1520)
+        self.assertEqual(client.download(*args), old)
+        self.assertEqual(self.paths(), [])
+        self.connection.getresponse.side_effect = [
+            *self.delivery(self.parquet(price=[10])), *self.delivery(self.parquet(price=[20])),
+            response(204),
+        ]
+        for price in (10, 20):
+            self.assertEqual(client.query(*args, refresh=True).loc[0, "price"], price)
+            self.assertFalse(old.exists())
+            self.assertEqual(client.download(*args), old)
+            self.assertEqual(pd.read_csv(old).loc[0, "price"], price)
+        self.assertIsNone(client.download(*args, refresh=True))
+        self.assertFalse(old.exists())
+        self.assertFalse(list(self.cache.rglob("*.parquet")))
+        self.assertTrue(client.query(*args).empty)
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"] * 2 + ["/v2/query"])
+
+    def test_local_export_failure_resumes_even_with_refresh_and_clear_counts_once(self):
+        self.connection.getresponse.side_effect = self.delivery(self.parquet(time=["093000012"]))
+        with patch.object(arrow_csv, "write_csv", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.client_for().download(*self.args, refresh=True)
+        self.assertFalse(list(self.cache.rglob("*.gz")))
+        self.assertFalse(list(self.cache.rglob("*.part")))
+        self.assertFalse(list(self.cache.rglob("*.pending")))
+        client = self.client_for()
+        self.assertEqual(client.query(*self.args).loc[0, "time"], "093000012")
+        with self.assertWarnsRegex(RuntimeWarning, "仅恢复本地转换"):
+            path = client.download(*self.args, refresh=True)
+        self.assertTrue(path.is_file())
+        self.assertFalse(list(self.cache.rglob("converting")))
+        self.assertEqual(client.clear_cache(self.args[0]), 1)
+        self.assertFalse(path.exists())
+        self.assertFalse(list(self.cache.rglob("*.parquet")))
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"])
+
+    def test_streaming_csv_writes_one_header_and_regenerates_deleted_export(self):
+        payload = self.parquet(time=[93000000] * 65537)
+        self.connection.getresponse.side_effect = self.delivery(payload)
+        client = self.client_for()
+        with patch.object(arrow_csv, "write_csv", wraps=arrow_csv.write_csv) as write:
+            path = client.download(*self.args)
+            self.assertEqual(write.call_count, 2)
+            self.assertEqual(client.download(*self.args), path)
+            self.assertEqual(write.call_count, 2)
+        path.unlink()
+        with gzip.open(client.download(*self.args), "rt", newline="") as stream:
+            reader = csv.reader(stream)
+            self.assertEqual(next(reader), ["time"])
+            self.assertEqual(sum(row == ["093000000"] for row in reader), 65537)
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"])
+
+    def test_refresh_waiting_for_export_shares_query(self):
+        self.connection.getresponse.side_effect = self.delivery(self.parquet(price=[42]))
+        writing, release, waiting = Event(), Event(), Event()
+        write, lock = arrow_csv.write_csv, sdk._locked
+
+        def pause(*args, **kwargs):
+            writing.set()
+            self.assertTrue(release.wait(timeout=5))
+            write(*args, **kwargs)
+
+        def entering(directory):
+            waiting.set()
+            return lock(directory)
+
+        with patch.object(arrow_csv, "write_csv", pause), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.client_for().download, *self.args, refresh=True)
+            self.assertTrue(writing.wait(timeout=5))
+            with patch.object(sdk, "_locked", entering):
+                second = pool.submit(self.client_for().query, *self.args, refresh=True)
+                try:
+                    self.assertTrue(waiting.wait(timeout=5))
+                    self.assertFalse(second.done())
+                finally:
+                    release.set()
+                self.assertTrue(first.result(timeout=5).is_file())
+                self.assertEqual(second.result(timeout=5).loc[0, "price"], 42)
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"])
+
+    def test_unknown_authenticated_format_is_not_published_or_requeried(self):
+        query, receipt = self.delivery(b"not a supported file", hint="parquet")
+        self.connection.getresponse.side_effect = [query, response(body={"key": "00" * 32,
+                                                   "bytes": len(b"not a supported file")}), receipt]
+        with self.assertRaises(InvalidTag):
+            self.client_for().download(*self.args)
+        with self.assertRaisesRegex(sdk.Level2Error, "format"):
+            self.client_for().query(*self.args)
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm", "/v1/confirm"])
+        self.assertTrue(list(self.cache.rglob("*.pending")))
+        for pattern in ("*.gz", "*.parquet", "*.part"):
+            self.assertFalse(list(self.cache.rglob(pattern)))
+
     def test_xshg_calendar_matches_service_and_does_not_guess_future_holidays(self):
         days = list(sdk._trading_days("2007-01-01", "2026-12-31"))
         self.assertEqual(len(days), 4860)
@@ -116,16 +312,16 @@ class Level2DownloadTests(TestCase):
         with self.assertRaises(TimeoutError) as ctx:
             self.client_for().download_batch(*args, **opts)
         self.assertIn("600519.SH 2026-09-30", ctx.exception.__notes__[0])
-        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm"] * 2)
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"] * 2)
         results = self.client_for().download_batch(*args, **opts)
         self.assertEqual([(sym, day, path is None) for sym, day, path in results], [
             ("588080.SH", "2026-09-30", False), ("600519.SH", "2026-09-30", False),
             ("588080.SH", "2026-10-08", True), ("600519.SH", "2026-10-08", True),
         ])
         self.assertEqual(self.client_for().download_batch(*args, **opts), results)
-        self.assertEqual(self.paths()[4:], ["/v1/confirm", "/v1/query", "/v1/query"])
+        self.assertEqual(self.paths()[4:], ["/v1/confirm", "/v2/query", "/v2/query"])
         for call in self.connection.request.call_args_list:
-            if call.args[1] == "/v1/query":
+            if call.args[1] == "/v2/query":
                 sent = json.loads(call.args[2])
                 self.assertEqual(sent["start_date"], sent["end_date"])
                 self.assertEqual(sent["fields"], ["time"])
@@ -137,7 +333,7 @@ class Level2DownloadTests(TestCase):
         ]
         client = self.client_for()
         self.assertEqual(client.download(*self.args).read_bytes(), self.csv)
-        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm", "/v1/confirm"])
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm", "/v1/confirm"])
         calls = self.connection.request.call_args_list
         self.assertEqual(calls[1].args[2], calls[2].args[2])
         self.assertTrue(client.last_timings["confirm_reconnect"])
@@ -160,7 +356,7 @@ class Level2DownloadTests(TestCase):
                 self.rfile.read(int(self.headers["Content-Length"]))
                 requests.append((self.path, self.client_address))
                 self.send_response(200)
-                if self.path == "/v1/query":
+                if self.path == "/v2/query":
                     payload = wire
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header("X-Request-ID", request_id)
@@ -182,9 +378,11 @@ class Level2DownloadTests(TestCase):
             finally:
                 server.shutdown()
                 worker.join(timeout=5)
-        self.assertEqual([p for p, _ in requests], ["/v1/query", "/v1/confirm"])
+        self.assertEqual([p for p, _ in requests], ["/v2/query", "/v1/confirm"])
         self.assertEqual(requests[0][1], requests[1][1])
         timings = client.last_timings
+        self.assertEqual(timings["delivery_format"], "csv.gz")
+        self.assertEqual(timings["confirmed_bytes"], len(self.csv))
         self.assertTrue(timings["reused_connection"])
         self.assertEqual(timings["server_export_s"], 0.2)
         self.assertEqual(timings["server_confirm_s"], 0.03)
@@ -215,11 +413,11 @@ class Level2DownloadTests(TestCase):
         self.assertEqual(json.loads(self.connection.request.call_args_list[0].args[2])["symbol"], "588080.sz")
         for code in ("588080", "588080.SH", "588080.SZ", "588080.sh"):
             self.assertEqual(self.client_for().download(code, *dates), path)
-        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm"])
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"])
         self.assertIsNone(client.download("588080.SH", *dates, refresh=True))
         self.assertIsNone(client.download("588080.SZ", *dates))
         self.assertIsNone(client.download("588080.BJ", *dates))
-        self.assertEqual(self.paths().count("/v1/query"), 3)
+        self.assertEqual(self.paths().count("/v2/query"), 3)
 
     def test_legacy_alias_pending_recovered_with_warning_then_refresh_is_explicit(self):
         old = self.legacy_etf("588080.SZ")
@@ -233,7 +431,7 @@ class Level2DownloadTests(TestCase):
         self.assertEqual(self.client_for().download("588080.SZ", *dates), path)
         self.assertEqual(self.paths(), ["/v1/confirm"])
         self.assertIsNone(self.client_for().download("588080", *dates, refresh=True))
-        self.assertEqual(self.paths(), ["/v1/confirm", "/v1/query"])
+        self.assertEqual(self.paths(), ["/v1/confirm", "/v2/query"])
 
     def test_overlapping_refreshes_share_one_query_including_empty(self):
         lock = sdk._locked
@@ -253,7 +451,7 @@ class Level2DownloadTests(TestCase):
                 paths = list(pool.map(fetch, codes))
             self.assertEqual(len(set(paths)), 1)
             self.assertEqual(paths[0] is None, empty)
-        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm", "/v1/query"])
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm", "/v2/query"])
 
     def test_clear_waits_for_dataframe_read(self):
         import pandas as pd
@@ -283,7 +481,7 @@ class Level2DownloadTests(TestCase):
                     release.set()
                 self.assertEqual(frame.result(timeout=5).loc[0, "price"], 1520)
                 self.assertEqual(clear.result(timeout=5), 1)
-        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm"])
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"])
 
     def test_refresh_replaces_empty_and_nonempty_without_changing_request(self):
         client = self.client_for()
@@ -298,8 +496,8 @@ class Level2DownloadTests(TestCase):
         self.assertIsNone(client.download(*self.args, refresh=True))
         self.assertFalse(path.exists())
         self.assertIsNone(client.download(*self.args))
-        self.assertEqual(self.paths(), ["/v1/query", "/v1/query", "/v1/confirm", "/v1/query"])
-        bodies = {c.args[2] for c in self.connection.request.call_args_list if c.args[1] == "/v1/query"}
+        self.assertEqual(self.paths(), ["/v2/query", "/v2/query", "/v1/confirm", "/v2/query"])
+        bodies = {c.args[2] for c in self.connection.request.call_args_list if c.args[1] == "/v2/query"}
         self.assertEqual(len(bodies), 1)
         self.assertNotIn("refresh", json.loads(bodies.pop()))
 
@@ -318,7 +516,7 @@ class Level2DownloadTests(TestCase):
             client.download(*self.args, refresh=True)
         self.assertEqual(path.read_bytes(), b"previous")
         self.assertEqual(self.client_for().download(*self.args).read_bytes(), self.csv)
-        self.assertEqual(self.paths()[-3:], ["/v1/query", "/v1/confirm", "/v1/confirm"])
+        self.assertEqual(self.paths()[-3:], ["/v2/query", "/v1/confirm", "/v1/confirm"])
 
     def test_clear_is_offline_and_scoped_including_etf_aliases(self):
         client = self.client_for()
@@ -364,7 +562,7 @@ class Level2DownloadTests(TestCase):
         self.connection.getresponse.side_effect = [self.query(), response(body=self.receipt)]
         for _ in range(2):
             self.assertEqual(self.client_for().download("588080.SH", *self.args[1:]).read_bytes(), self.csv)
-        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm"])
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"])
         self.assertEqual(client.clear_cache("600519"), 1)
 
     def test_invalid_cache_options_never_send_a_paid_query(self):
@@ -385,7 +583,7 @@ class Level2DownloadTests(TestCase):
         self.assertEqual(path.read_bytes(), self.csv)
         self.assertNotIn("dedicated-key", str(path))
         self.assertEqual(self.client_for().download(*self.args, **options), path)
-        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm"])
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"])
         for call in self.https.call_args_list:
             self.assertEqual(call.args[0], "edge.example")
         query, confirm = self.connection.request.call_args_list
@@ -411,7 +609,7 @@ class Level2DownloadTests(TestCase):
         client.download(*self.args, channel="orders")
         self.client_for(api_key="another-key").download(*self.args)
         self.client_for(edge_origin="https://other.example").download(*self.args)
-        self.assertEqual(self.paths(), ["/v1/query"] * 5)
+        self.assertEqual(self.paths(), ["/v2/query"] * 5)
         self.assertEqual(set(json.loads(self.connection.request.call_args_list[0].args[2])),
                          {"symbol", "start_date", "end_date", "channel"})
 
@@ -427,7 +625,7 @@ class Level2DownloadTests(TestCase):
             paths = list(pool.map(download, range(5)))
         self.assertEqual(len(set(paths)), 1)
         self.assertEqual(paths[0].read_bytes(), self.csv)
-        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm"])
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"])
 
     def test_truncated_or_invalid_results_are_never_confirmed(self):
         invalid = [
@@ -445,7 +643,7 @@ class Level2DownloadTests(TestCase):
             for pattern in ("*.part", "*.pending", "*.gz"):
                 self.assertFalse(list(self.cache.rglob(pattern)))
         self.assertEqual(self.client_for().download(*self.args).read_bytes(), self.csv)
-        self.assertEqual(self.paths(), ["/v1/query"] * (len(invalid) + 1) + ["/v1/confirm"])
+        self.assertEqual(self.paths(), ["/v2/query"] * (len(invalid) + 1) + ["/v1/confirm"])
 
     def test_confirmation_interruption_and_failed_authentication_resume_without_requery(self):
         self.connection.getresponse.side_effect = [
@@ -462,7 +660,7 @@ class Level2DownloadTests(TestCase):
             self.assertFalse(list(self.cache.rglob("*.gz")))
             self.assertFalse(list(self.cache.rglob("*.part")))
         self.assertEqual(self.client_for().download(*self.args).read_bytes(), self.csv)
-        self.assertEqual(self.paths(), ["/v1/query"] + ["/v1/confirm"] * 6)
+        self.assertEqual(self.paths(), ["/v2/query"] + ["/v1/confirm"] * 6)
         self.assertEqual(len({c.args[2] for c in self.connection.request.call_args_list[1:]}), 1)
 
     def test_corrupt_pending_fails_closed(self):
@@ -473,7 +671,7 @@ class Level2DownloadTests(TestCase):
         pending.write_bytes(self.wire[:-1])
         with self.assertRaisesRegex(sdk.Level2Error, "Corrupt pending"):
             self.client_for().download(*self.args)
-        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm"])
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"])
 
     def test_expiry_requires_explicit_retry(self):
         self.connection.getresponse.side_effect = [
@@ -481,13 +679,13 @@ class Level2DownloadTests(TestCase):
         ]
         with self.assertRaisesRegex(sdk.Level2Error, "410: expired"):
             self.client_for().download(*self.args)
-        self.assertEqual(self.paths(), ["/v1/query", "/v1/confirm"])
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"])
         self.assertIsNone(self.client_for().download(*self.args))
-        self.assertEqual(self.paths()[-1], "/v1/query")
+        self.assertEqual(self.paths()[-1], "/v2/query")
 
     def test_http_errors_and_redirects_are_not_cached_or_followed(self):
         self.connection.getresponse.side_effect = [
-            response(307, Location="https://another.example/v1/query"),
+            response(307, Location="https://another.example/v2/query"),
             response(403, {"error": "not allowed"}), response(204),
         ]
         with self.assertRaisesRegex(sdk.Level2Error, "307"):
@@ -495,7 +693,7 @@ class Level2DownloadTests(TestCase):
         with self.assertRaisesRegex(sdk.Level2Error, "403: not allowed"):
             self.client_for().download(*self.args)
         self.assertIsNone(self.client_for().download(*self.args))
-        self.assertEqual(self.paths(), ["/v1/query"] * 3)
+        self.assertEqual(self.paths(), ["/v2/query"] * 3)
 
     def test_only_explicit_secure_edges_or_loopback(self):
         for origin in ("", "http://example.org", "http://localhost.example", "https://user@edge.example",

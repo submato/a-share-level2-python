@@ -4,7 +4,8 @@
 [在线查询和流量计费说明](https://level2.dataflowserver.org/products/level2/api/?utm_source=pypi&utm_medium=package&utm_campaign=level2_2026_q4&utm_content=a-share-level2-python)
 · [完整文档与示例](https://github.com/submato/a-share-level2-python#readme)
 
-Python 3.11+，`pip install dataflow-l2` 后可免密试读贵州茅台的固定样例：
+旧版收费查询接口已停用，请用 `python -m pip install -U "dataflow-l2[pandas]>=0.1.5"` 升级并重启 Python 进程或 Notebook 内核。无需修改业务代码或 API Key。
+需要 Python 3.11+，基础安装包含 `pyarrow>=18`。可免密试读贵州茅台的固定样例：
 
 ```python
 from dataflow_l2 import Level2
@@ -15,8 +16,15 @@ print(client.sample_trades()[:3])
 ```
 
 完整历史明细需要流量包和本机环境变量 `LEVEL2_API_KEY`。安装 `dataflow-l2[paid]` 后可用
-`download()` 下载压缩 CSV，或安装 `dataflow-l2[pandas]` 后用 `query()` 读取 DataFrame。
-相同条件优先读取本地缓存，命中不联网、不扣量。默认缓存目录为 `~/.cache/dataflow-l2/`。
+`download()` 下载 `.csv.gz`，或安装 `dataflow-l2[pandas]` 后用 `query()` 读取 DataFrame。
+
+0.1.5 起，部分查询使用 Parquet 交付，可能提速并减少流量；小结果、部分 ETF 等仍可能使用 CSV.gz。
+按实际交付的文件字节数扣量，不按本地导出大小计算，并非每笔查询都能节省流量。
+`query()` 可直读 Parquet，保留列顺序、日期字符串、九位时间文本和可空 `UInt64` 编号。
+`download()` 按需在本机分批转为压缩 CSV。转换中断时，保留缓存并用原参数重试即可。
+
+两种方法共用缓存，命中不联网、不扣量。升级后可继续使用旧缓存和待确认文件。
+默认缓存目录为 `~/.cache/dataflow-l2/`。
 
 0.1.4 起自动跳过周末和 2007–2026 年已知的交易所休市日。`download_batch()` 按交易日、
 证券顺序串行下载，返回 `(证券代码, 日期, 压缩文件路径或 None)` 列表。每笔未缓存下载单独计费。

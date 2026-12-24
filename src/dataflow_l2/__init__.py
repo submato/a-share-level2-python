@@ -1,5 +1,6 @@
 """DataFlow Level2 historical data client."""
 import csv
+import gzip
 import io
 import json
 import os
@@ -24,6 +25,12 @@ _CHUNK = 1024 * 1024
 _MAX_SAMPLE_BYTES = 1024 * 1024
 _SITE = "https://level2.dataflowserver.org"
 _REQUEST_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+_QUERY = "/v2/query"
+_RESULTS = ("result.parquet", "result.csv.gz", "empty")
+_TEXT = ("万得代码", "交易所代码", "自然日", "时间", "成交代码", "委托代码", "BS标志",
+         "wind_code", "ex_code", "date", "time", "trade_code", "order_code", "order_type",
+         "bs_flag", "trade_flag")
+_IDS = ("trade_id", "order_id", "ex_order_id", "ask_order_id", "bid_order_id")
 
 # Weekday closures from the service's exchange_calendars 4.13.4 XSHG sessions.
 # Unknown years skip weekends only: never guess a future weekday closure.
@@ -83,8 +90,9 @@ def _check_options(channel, fields, start_time, end_time):
 class Level2Error(RuntimeError):
     """An edge request failed or returned an invalid result."""
 
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, *, retry_after=None):
         self.status = status
+        self.retry_after = retry_after
         super().__init__(f"HTTP {status}: {message}" if status else message)
 
 
@@ -173,8 +181,17 @@ def _receive(response, directory):
     return pending
 
 
-def _decrypt(pending, result, size, key, ciphers):
-    with _staging(result.parent) as part:
+def _invalidate(directory, keep=None):
+    # The CSV may be either the original delivery or a local Parquet export.
+    # A refresh must invalidate that export even when only query() was called.
+    for name in (*_RESULTS, "converting"):
+        path = directory / name
+        if path != keep:
+            path.unlink(missing_ok=True)
+
+
+def _decrypt(pending, directory, size, key, ciphers):
+    with _staging(directory) as part:
         with pending.open("rb") as wire, part.open("wb") as out:
             nonce = wire.read(12)
             wire.seek(-16, os.SEEK_END)
@@ -191,8 +208,94 @@ def _decrypt(pending, result, size, key, ciphers):
             out.write(decryptor.finalize())
             out.flush()
             os.fsync(out.fileno())
+        # Inspect only authenticated plaintext, never a format hint from HTTP.
+        with part.open("rb") as source:
+            magic = source.read(4)
+        if magic == b"PAR1":
+            result = directory / "result.parquet"
+        elif magic.startswith(b"\x1f\x8b"):
+            result = directory / "result.csv.gz"
+        else:
+            raise Level2Error("Unknown authenticated result format")
         _commit(part, result)
+        _invalidate(directory, keep=result)
     pending.unlink()
+    return result
+
+
+def _normalize(table):
+    """Restore public text and identifier types before any float conversion."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    for i, name in enumerate(table.column_names):
+        if name not in _TEXT and name not in _IDS:
+            continue
+        values = table.column(i)
+        if name in _TEXT or not pa.types.is_integer(values.type):
+            values = values.cast(pa.string())
+            values = pc.if_else(pc.equal(values, ""), None, values)
+        if name in _IDS:
+            values = values.cast(pa.uint64())
+        elif name in ("time", "时间"):
+            values = pc.utf8_lpad(values, 9, "0")
+        table = table.set_column(i, name, values)
+    return table
+
+
+def _parquet_frame(pd, path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with pq.ParquetFile(path) as source:
+        table = _normalize(source.read())
+    # Compact integer columns should look like pandas.read_csv's inferred
+    # int64 (or float64 with gaps). Only identifiers use nullable UInt64.
+    for i, field in enumerate(table.schema):
+        if field.name not in _IDS and pa.types.is_integer(field.type):
+            values = table.column(i)
+            try:
+                values = values.cast(pa.int64())
+            except pa.ArrowInvalid:
+                # A genuine uint64 outside int64's range must stay exact.
+                continue
+            table = table.set_column(i, field.name, values)
+    types = {pa.string(): pd.StringDtype(), pa.uint64(): pd.UInt64Dtype()}
+    return table.to_pandas(ignore_metadata=True, types_mapper=types.get)
+
+
+def _as_csv(path):
+    """Export at most one Arrow batch at a time, under the paid query lock."""
+    if path is None or path.suffix != ".parquet":
+        return path
+    directory = path.parent
+    target = directory / "result.csv.gz"
+    marker = directory / "converting"
+    if target.is_file():
+        marker.unlink(missing_ok=True)
+        return target
+    # A failed export (including process exit) must be resumable locally,
+    # even when the caller repeats the original refresh=True invocation.
+    marker.touch()
+    import pyarrow as pa
+    import pyarrow.csv as arrow_csv
+    import pyarrow.parquet as pq
+
+    with _staging(directory) as part:
+        with pq.ParquetFile(path) as source, part.open("wb") as out:
+            with gzip.GzipFile(filename="", fileobj=out, mode="wb", compresslevel=1, mtime=0) as sink:
+                first = True
+                for batch in source.iter_batches(batch_size=65536):
+                    table = _normalize(pa.Table.from_batches([batch]))
+                    arrow_csv.write_csv(table, sink, write_options=arrow_csv.WriteOptions(include_header=first))
+                    first = False
+                if first:
+                    arrow_csv.write_csv(source.schema_arrow.empty_table(), sink)
+            out.flush()
+            os.fsync(out.fileno())
+        _commit(part, target)
+    marker.unlink()
+    return target
 
 
 def _generation(directory):
@@ -256,7 +359,7 @@ class Level2:
                                      item.strip(), re.ASCII)
                 if match:
                     self._metrics.timings[f"server_{match[1]}_s"] = float(match[2]) / 1000
-            if response.status != 200 and not (path == "/v1/query" and response.status == 204):
+            if response.status != 200 and not (path == _QUERY and response.status == 204):
                 try:
                     error = json.loads(response.read(65536))
                 except ValueError:
@@ -264,6 +367,13 @@ class Level2:
                 message = error.get("error") if isinstance(error, dict) else None
                 if not isinstance(message, str) or self._key in message:
                     message = None
+                if (path == _QUERY and response.status == 429 and isinstance(error, dict)
+                        and error.get("code") == "query_busy"):
+                    delay = error.get("retry_after")
+                    if type(delay) is not int or not 1 <= delay <= 3600:
+                        delay = 30
+                    raise Level2Error(message or f"查询繁忙，未受理、未扣量。请在 {delay} 秒后重试。",
+                                      429, retry_after=delay)
                 raise Level2Error(message or "Unexpected edge response", response.status)
             yield response
 
@@ -310,10 +420,8 @@ class Level2:
             if directory.is_symlink() or not re.fullmatch(r"[0-9a-f]{64}", directory.name):
                 continue
             with _locked(directory):
-                result, empty = directory / "result.csv.gz", directory / "empty"
-                if result.is_file() or empty.is_file():
-                    result.unlink(missing_ok=True)
-                    empty.unlink(missing_ok=True)
+                if any((directory / name).is_file() for name in _RESULTS):
+                    _invalidate(directory)
                     removed += 1
         return removed
 
@@ -325,8 +433,9 @@ class Level2:
         Retry with identical arguments and the same cache to resume a lost confirmation.
         A 410 means the 30-minute reservation expired; another call can issue a fresh query.
         """
-        with self._download(symbol, start_date, end_date, channel, fields, start_time, end_time, refresh) as path:
-            return path
+        with self._download(symbol, start_date, end_date, channel, fields, start_time, end_time,
+                            refresh, as_csv=True) as path:
+            return _as_csv(path)
 
     def download_batch(self, symbols, start_date, end_date, channel="trades", *,
                        fields=None, start_time=None, end_time=None):
@@ -357,7 +466,8 @@ class Level2:
         return results
 
     @contextmanager
-    def _download(self, symbol, start_date, end_date, channel, fields, start_time, end_time, refresh):
+    def _download(self, symbol, start_date, end_date, channel, fields, start_time, end_time,
+                  refresh, *, as_csv=False):
         self._metrics.timings = {}
         if type(refresh) is not bool:
             raise ValueError("refresh must be a bool")
@@ -404,23 +514,32 @@ class Level2:
                 marker = entry / tag
                 if not marker.exists():
                     if (root / "cleared" / tag).exists():
-                        (entry / "result.csv.gz").unlink(missing_ok=True)
-                        (entry / "empty").unlink(missing_ok=True)
+                        _invalidate(entry)
                     marker.touch()
                 pending.extend(p for p in entry.iterdir() if p.suffix == ".pending")
 
             current = _generation(directory)
             joined = refresh and current is not None and before != current
-            if not pending and (not refresh or joined):
+            retry_export = as_csv and (directory / "converting").is_file()
+            if not pending and (not refresh or joined or retry_export):
                 # Before 0.1.3 multiple spellings could each hold a result.
                 # Once a new result is published, never revive an older alias.
                 candidates = directories if current is None else [directory]
-                files = [d / f for d in candidates for f in ("result.csv.gz", "empty")
-                         if (d / f).is_file()]
+                files = []
+                for entry in candidates:
+                    for name in _RESULTS:  # Prefer original Parquet over a newer CSV export.
+                        if (entry / name).is_file():
+                            files.append(entry / name)
+                            break
                 if files:
                     hit = max(files, key=lambda p: p.stat().st_mtime_ns)
                     if joined and current.startswith(b"resume"):
                         _warn_recovered()
+                    if retry_export:
+                        locks.callback(_published, directory, recovered=True)
+                        if refresh:
+                            warnings.warn("上次 CSV 转换未完成，本次仅恢复本地转换，未重新查询。",
+                                          RuntimeWarning, stacklevel=3)
                     self._metrics.timings["source"] = "cache"
                     self.cache_hits["empty" if hit.name == "empty" else "download"] += 1
                     yield None if hit.name == "empty" else hit
@@ -434,7 +553,9 @@ class Level2:
                 if len(pending) != 1:
                     raise Level2Error("存在多笔待确认下载，请保留缓存，用原证券写法重试并核对历史扣量。")
             path = self._fetch(edge, body, directory, pending[0] if pending else None)
-            _published(directory, recovered=bool(pending))
+            # Publish just before unlocking, so refreshes arriving during a
+            # long CSV export or DataFrame read also join this delivery.
+            locks.callback(_published, directory, recovered=bool(pending))
             if pending and refresh:
                 _warn_recovered()
             yield path
@@ -448,7 +569,6 @@ class Level2:
             return self._transfer(connection, edge, body, directory, pending, timings, ciphers)
 
     def _transfer(self, connection, edge, body, directory, pending, timings, ciphers):
-        result = directory / "result.csv.gz"
         empty = directory / "empty"
         reused = False
         if pending is not None:
@@ -460,12 +580,12 @@ class Level2:
                 raise Level2Error("Corrupt pending result; cannot safely retry")
         else:
             start = perf_counter()
-            with self._post(connection, edge, "/v1/query", body) as response:
+            with self._post(connection, edge, _QUERY, body) as response:
                 headers = perf_counter()
                 timings["query_s"] = headers - start
                 if response.status == 204:
                     empty.touch()
-                    result.unlink(missing_ok=True)
+                    _invalidate(directory, keep=empty)
                     return None
                 pending = _receive(response, directory)
                 timings["download_s"] = perf_counter() - headers
@@ -508,9 +628,11 @@ class Level2:
                 or not re.fullmatch(r"[0-9a-fA-F]{64}", receipt["key"])):
             raise Level2Error("Invalid confirmation receipt")
         start = perf_counter()
-        _decrypt(pending, result, int(size), bytes.fromhex(receipt["key"]), ciphers)
+        result = _decrypt(pending, directory, int(size), bytes.fromhex(receipt["key"]), ciphers)
         timings["decrypt_s"] = perf_counter() - start
-        empty.unlink(missing_ok=True)
+        # A recovered receipt describes the original delivery, not another charge.
+        timings["confirmed_bytes"] = receipt["bytes"]
+        timings["delivery_format"] = "parquet" if result.suffix == ".parquet" else "csv.gz"
         return result
 
     def query(self, symbol, start_date, end_date, channel="trades", *,
@@ -527,14 +649,15 @@ class Level2:
     def _frame(pd, path, fields):
         if path is None:
             return pd.DataFrame(columns=fields)
-        text = ("万得代码", "交易所代码", "自然日", "时间", "成交代码", "委托代码", "BS标志",
-                "wind_code", "ex_code", "date", "time", "trade_code", "order_code", "order_type",
-                "bs_flag", "trade_flag")
-        types = dict.fromkeys(text, "string")
-        types.update(dict.fromkeys(("trade_id", "order_id", "ex_order_id",
-                                    "ask_order_id", "bid_order_id"), "UInt64"))
-        return pd.read_csv(path, compression="gzip", dtype=types,
-                           keep_default_na=False, na_values=[""])
+        if path.suffix == ".parquet":
+            return _parquet_frame(pd, path)
+        types = dict.fromkeys(_TEXT, "string")
+        types.update(dict.fromkeys(_IDS, "UInt64"))
+        frame = pd.read_csv(path, compression="gzip", dtype=types,
+                            keep_default_na=False, na_values=[""])
+        if "time" in frame:
+            frame["time"] = frame["time"].str.zfill(9)
+        return frame
 
     def sample(self, days=1):
         """Return a cached 2025 trade summary for 1, 5, 23 or 243 trading days."""
