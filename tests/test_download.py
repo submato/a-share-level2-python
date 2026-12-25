@@ -89,6 +89,24 @@ class Level2DownloadTests(TestCase):
                                     "X-Result-Format": hint})
         return query, response(body={"key": key.hex(), "bytes": len(payload)})
 
+    def test_balance_hint_only_on_official_query_without_replaying_post(self):
+        self.connection.getresponse.side_effect = [
+            response(402, {"error": "estimated 999 bytes"}),
+            response(402, {"error": "insufficient balance"}),
+        ]
+        official = sdk.Level2(cache_dir=self.cache, edge_origin="https://level2.dataflowserver.org")
+        with self.assertRaises(sdk.Level2Error) as caught:
+            official.download(*self.args)
+        self.assertEqual(caught.exception.status, 402)
+        self.assertIn("estimated 999 bytes", str(caught.exception))
+        self.assertIn("https://level2.dataflowserver.org/products/level2/api/recharge/?", str(caught.exception))
+        self.assertNotIn("dedicated-key", str(caught.exception))
+        self.assertNotIn(self.args[0], str(caught.exception))
+        self.assertEqual(self.paths(), ["/level2/v2/query"])
+        with self.assertRaises(sdk.Level2Error) as custom:
+            self.client_for().download(*self.args)
+        self.assertNotIn("recharge", str(custom.exception))
+
     def test_query_busy_exposes_retry_delay_without_replaying_post(self):
         self.connection.getresponse.side_effect = [
             response(429, {"code": "query_busy", "retry_after": 17}),

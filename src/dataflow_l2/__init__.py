@@ -367,6 +367,11 @@ class Level2:
                 message = error.get("error") if isinstance(error, dict) else None
                 if not isinstance(message, str) or self._key in message:
                     message = None
+                if path == _QUERY and response.status == 402 and edge.hostname == "level2.dataflowserver.org":
+                    hint = ("可用流量不足，请缩小查询范围，或查看余额与充值："
+                            f"{_SITE}/products/level2/api/recharge/?utm_source=python_sdk"
+                            "&utm_medium=client&utm_campaign=level2_2026_q4&utm_content=query_402")
+                    raise Level2Error(f"{message}\n{hint}" if message else hint, 402)
                 if (path == _QUERY and response.status == 429 and isinstance(error, dict)
                         and error.get("code") == "query_busy"):
                     delay = error.get("retry_after")

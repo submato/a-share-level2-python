@@ -23,23 +23,28 @@ python -m pip install -U "dataflow-l2>=0.1.5"
 python -m pip install -U dataflow-l2-mcp "dataflow-l2[paid]>=0.1.5"
 ```
 
-## 免费试读，无需密钥
+## 免费试读：100 笔成交里有几笔超过 50 万元？
 
 ```python
+from decimal import Decimal
 from dataflow_l2 import Level2
 
-client = Level2()
-print(client.sample(days=1))
-rows = client.sample_trades()
-print(len(rows), rows[:2])
+rows = Level2().sample_trades()
+amounts = [Decimal(r["price"]) * Decimal(r["volume"]) / 10000 for r in rows]
+print(len(rows), "笔成交，超过 50 万元的有", sum(v > 500000 for v in amounts), "笔")
+print(f"最大单笔 {max(amounts):,.2f} 元")
 ```
+
+无需密钥。固定样本为 600519.SH 在 2025-12-31 的 100 笔成交，最大一笔 **2,085,000.00 元**。价格除以 10000 换算为元，数量为股。全部记录在同一毫秒，不能按时间去重，也不适合测连续交易信号。代码采用 MIT 许可，行情数据不在此许可范围内。
 
 - `sample(days)` 返回 `600519.SH` 在 2025 年的固定汇总字典，可选 `1、5、23、243` 个交易日。不是指定日期的查询。
 - `sample_trades()` 读取[真实逐笔成交 CSV](https://level2.dataflowserver.org/products/level2/api/sample/trades.csv)，返回 100 个字典，不含表头。各列保留字符串，避免丢失前导零或大整数精度。接口不可用时抛出网络异常（如 HTTP 404）；格式或行数不符抛出 `ValueError`，不会替换为模拟数据或切换到收费接口。
 
+继续练习：[大单筛选](https://github.com/submato/ashare-l2/blob/main/scripts/large_trades.py) · [资金流统计](https://github.com/submato/a-share-capital-flow) · [十档盘口回放](https://github.com/submato/a-share-order-book) · [逐笔回测](https://github.com/submato/a-share-tick-backtest)。
+
 ## 历史明细：可能扣流量
 
-样本日期为 2025-12-31，`price` 除以 10000 得到元，`time` 格式为 HHMMSSmmm。代码采用 MIT 许可，行情数据不在此许可范围内。可用独立示例练习[十档回放](https://github.com/submato/a-share-order-book)、[逐笔回测](https://github.com/submato/a-share-tick-backtest)和[大单统计](https://github.com/submato/a-share-capital-flow)。
+先[查自选股票的覆盖范围和流量规则](https://level2.dataflowserver.org/products/level2/api/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=sdk_trade_example)。建议从一只股票的一个交易日开始，确认字段和单位后再扩大范围。
 
 先在进程环境中安全注入专用 `LEVEL2_API_KEY`。不要把密钥写进代码、命令历史或对话。下面两个方法会主动访问历史数据服务；只在确认接受计费后执行。**SDK 本身没有 MCP 的二次确认开关。**
 
@@ -59,6 +64,33 @@ print(frame.head())
 ```
 
 `channel` 可选 `trades`、`orders`、`quotes`。字段、日期可用性以服务端为准。`fields` 和起止时间可省略；缩小**查询条件**可以减少下载量，`head()` 只影响本地展示。大区间建议按月使用 `download()`。
+
+### 开盘集合竞价：查 09:15 至 09:25 的历史快照
+
+想知道开盘前有多少条行情更新，用 `quotes` 而不是 `trades`。下面是另一笔独立的收费查询，需安装 `dataflow-l2[pandas]`：
+
+```python
+from dataflow_l2 import Level2
+
+quotes = Level2().query(
+    "600519.SH", "2025-12-31", "2025-12-31", channel="quotes",
+    start_time="09:15:00", end_time="09:25:00.999",
+    fields=["time", "bid_px1", "ask_px1", "bid_vol1", "ask_vol1"],
+)
+if quotes.empty:
+    print("该时段没有快照，先核对交易日和覆盖范围")
+else:
+    print(len(quotes), "条快照；最后一条原始记录：")
+    print(quotes.tail(1).to_string(index=False))
+```
+
+集合竞价的盘口字段与连续竞价含义可能不同，最后一条快照不一定是开盘成交价。需要[更换证券或查询日期](https://level2.dataflowserver.org/products/level2/api/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=sdk_opening_auction)时，先验证一笔，再开始批量任务。
+
+### 批量查询之前
+
+- **空结果**：检查代码后缀、上市日期、停牌与数据覆盖。短窗口无成交不代表整天没行情；扩大时段或换通道属于新查询，可能扣量。不要循环刷新空结果。
+- **HTTP 402**：先[检查余额或补充流量](https://level2.dataflowserver.org/products/level2/api/recharge/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=sdk_balance_help)，也可缩短日期范围、减少字段。不要反复提交原请求。
+- **HTTP 429**：暂停并发任务，按 `Level2Error.retry_after` 提示等待。优先串行查询；繁忙不等于没有数据。
 
 ### 交付格式与计费（0.1.5 起）
 

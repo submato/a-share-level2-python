@@ -5,18 +5,33 @@
 · [完整文档与示例](https://github.com/submato/a-share-level2-python#readme)
 
 旧版收费查询接口已停用，请用 `python -m pip install -U "dataflow-l2[pandas]>=0.1.5"` 升级并重启 Python 进程或 Notebook 内核。无需修改业务代码或 API Key。
-需要 Python 3.11+，基础安装包含 `pyarrow>=18`。可免密试读贵州茅台的固定样例：
+需要 Python 3.11+，基础安装包含 `pyarrow>=18`。
+
+## 先算一次大单成交额，无需密钥
+
+基础安装 `python -m pip install -U "dataflow-l2>=0.1.5"` 即可。下面只读取贵州茅台的 100 笔固定成交，不访问付费接口。
 
 ```python
+from decimal import Decimal
 from dataflow_l2 import Level2
 
 client = Level2()
-print(client.sample(days=1))
-print(client.sample_trades()[:3])
+rows = client.sample_trades()
+amounts = [Decimal(r["price"]) * Decimal(r["volume"]) / 10000 for r in rows]
+large = [amount for amount in amounts if amount >= 200000]
+print(f"{len(large)} 笔，合计 {sum(large):,.2f} 元")
 ```
+
+预期输出：`34 笔，合计 16,124,000.00 元`。样例来自 2025-12-31 的同一毫秒，不能按时间去重。这是单笔金额筛选，不识别交易者身份。
+
+[换成自选股票，查看日期覆盖和费用](https://level2.dataflowserver.org/products/level2/api/?utm_source=pypi&utm_medium=package&utm_campaign=level2_2026_q4&utm_content=pypi_large_trades) · [开盘集合竞价快照示例](https://github.com/submato/a-share-level2-python#readme) · [资金流统计](https://github.com/submato/a-share-capital-flow) · [十档回放](https://github.com/submato/a-share-order-book) · [逐笔回测](https://github.com/submato/a-share-tick-backtest)
+
+## 换成历史明细（可能扣流量）
 
 完整历史明细需要流量包和本机环境变量 `LEVEL2_API_KEY`。安装 `dataflow-l2[paid]` 后可用
 `download()` 下载 `.csv.gz`，或安装 `dataflow-l2[pandas]` 后用 `query()` 读取 DataFrame。
+
+先用一只股票、一个交易日试查。集合竞价阶段要看盘口变化，请用 `channel="quotes"`。空结果时先核对上市日期、停牌、通道和时段，不要反复刷新。HTTP 402 请[检查剩余额度](https://level2.dataflowserver.org/products/level2/api/recharge/?utm_source=pypi&utm_medium=package&utm_campaign=level2_2026_q4&utm_content=pypi_balance_help)；429 请降低并发并按 `retry_after` 等待。
 
 0.1.5 起，部分查询使用 Parquet 交付，可能提速并减少流量；小结果、部分 ETF 等仍可能使用 CSV.gz。
 按实际交付的文件字节数扣量，不按本地导出大小计算，并非每笔查询都能节省流量。
@@ -32,6 +47,9 @@ print(client.sample_trades()[:3])
 
 ```python
 # 需要下载权限；调用即执行，可能扣量
+from dataflow_l2 import Level2
+
+client = Level2()
 results = client.download_batch(["588080.SH", "600519.SH"], "2026-12-04", "2026-12-07", channel="quotes")
 print(client.last_timings)  # 最后一笔下载的分段耗时（秒）
 ```
