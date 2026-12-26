@@ -1,26 +1,30 @@
-# A 股 Level2 Python SDK
+# A股 Level2 历史数据 API · DataFlow Python SDK
 
-用 `dataflow_l2.Level2` 读取免费成交样例，或按证券、日期、时段和字段下载历史逐笔成交、逐笔委托、十档行情快照。不是盘中实时推送。
+**用 Python 实时查询已入库的沪深 A 股 Level2 历史数据。** `dataflow-l2` 按股票、日期、时段和字段查询逐笔成交、逐笔委托与十档盘口快照。只研究一只股票时，无需先下载全市场文件。这里的实时查询不提供盘中行情推送。
 
-[查看数据说明、覆盖范围和计费规则](https://level2.dataflowserver.org/products/level2/api/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=a-share-level2-python)
+[免登录预览 100 笔真实成交](https://level2.dataflowserver.org/products/level2/api/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=sdk_sample_preview#free-sample) · [单股查询示例](#单股查询示例) · [数据覆盖与计费](https://level2.dataflowserver.org/products/level2/api/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=sdk_readme_pricing#pricing) · [全市场整包与 CSV 字段](https://github.com/submato/ashare-l2)
+
+`sample_trades()` 免费试读，无需密钥。自选明细使用独立的 API 流量包：`query()` 返回 pandas DataFrame，`download()` 保存压缩 CSV。命中本地缓存不重复扣量。
+
+Python SDK for on-demand historical China A-share Level 2 data (SSE and SZSE): tick-by-tick trades, individual orders and 10-level order book snapshots. Fixed sample free; custom queries metered. No live market feed.
 
 ## 安装
 
-Python 3.11+。**旧版收费查询接口已停用，请升级到 0.1.5 或更高版本。** 在独立虚拟环境中从 [PyPI](https://pypi.org/project/dataflow-l2/) 安装或升级：
+Python 3.11+。**自选历史查询需要 0.1.6 或更高版本**。在运行脚本的 Python 环境中从 [PyPI](https://pypi.org/project/dataflow-l2/) 安装或升级：
 
 ```sh
-python -m pip install -U "dataflow-l2>=0.1.5"
+python -m pip install -U "dataflow-l2>=0.1.6"
 ```
 
 升级后重启 Python 进程或 Notebook 内核。原有查询代码、API Key 和缓存目录不用改。基础安装包含 `pyarrow>=18`。免费试读无需密钥，也不需要以下扩展：
 
-- 付费下载：`python -m pip install -U "dataflow-l2[paid]"`（含 cryptography）。
-- 使用 `query()` 返回 DataFrame：`python -m pip install -U "dataflow-l2[pandas]"`（含 cryptography 和 pandas）。
+- 付费下载：`python -m pip install -U "dataflow-l2[paid]>=0.1.6"`（含 cryptography）。
+- 使用 `query()` 返回 DataFrame：`python -m pip install -U "dataflow-l2[pandas]>=0.1.6"`（含 cryptography 和 pandas）。
 
 需要给 AI 客户端接入 stdio 工具时，可一次安装 [MCP 服务](https://github.com/submato/a-share-level2-mcp) 和 SDK：
 
 ```sh
-python -m pip install -U dataflow-l2-mcp "dataflow-l2[paid]>=0.1.5"
+python -m pip install -U dataflow-l2-mcp "dataflow-l2[paid]>=0.1.6"
 ```
 
 ## 免费试读：100 笔成交里有几笔超过 50 万元？
@@ -35,14 +39,18 @@ print(len(rows), "笔成交，超过 50 万元的有", sum(v > 500000 for v in a
 print(f"最大单笔 {max(amounts):,.2f} 元")
 ```
 
-无需密钥。固定样本为 600519.SH 在 2025-12-31 的 100 笔成交，最大一笔 **2,085,000.00 元**。价格除以 10000 换算为元，数量为股。全部记录在同一毫秒，不能按时间去重，也不适合测连续交易信号。代码采用 MIT 许可，行情数据不在此许可范围内。
+无需密钥。固定样本为 600519.SH 在 2025-12-31 的 100 笔成交，**9 笔超过 50 万元，最大一笔 2,085,000.00 元**。价格除以 10000 换算为元，数量为股。全部记录在同一毫秒，不能按时间去重，也不适合测连续交易信号。代码采用 MIT 许可，行情数据不在此许可范围内。
 
 - `sample(days)` 返回 `600519.SH` 在 2025 年的固定汇总字典，可选 `1、5、23、243` 个交易日。不是指定日期的查询。
 - `sample_trades()` 读取[真实逐笔成交 CSV](https://level2.dataflowserver.org/products/level2/api/sample/trades.csv)，返回 100 个字典，不含表头。各列保留字符串，避免丢失前导零或大整数精度。接口不可用时抛出网络异常（如 HTTP 404）；格式或行数不符抛出 `ValueError`，不会替换为模拟数据或切换到收费接口。
 
 继续练习：[大单筛选](https://github.com/submato/ashare-l2/blob/main/scripts/large_trades.py) · [资金流统计](https://github.com/submato/a-share-capital-flow) · [十档盘口回放](https://github.com/submato/a-share-order-book) · [逐笔回测](https://github.com/submato/a-share-tick-backtest)。
 
-## 历史明细：可能扣流量
+<a id="历史明细可能扣流量"></a>
+
+## 单股查询示例
+
+**如何用 Python 查询 A 股开盘第一分钟的逐笔成交？** 安装上面的 `dataflow-l2[pandas]`，用 `trades` 选成交通道，将时段限制为 09:30:00 至 09:30:59.999。以下自选明细查询会消耗流量，免费试读请用 `sample_trades()`。
 
 先[查自选股票的覆盖范围和流量规则](https://level2.dataflowserver.org/products/level2/api/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=sdk_trade_example)。建议从一只股票的一个交易日开始，确认字段和单位后再扩大范围。
 
@@ -63,7 +71,7 @@ frame = client.query(**params)    # 同参数复用缓存；空结果为 DataFra
 print(frame.head())
 ```
 
-`channel` 可选 `trades`、`orders`、`quotes`。字段、日期可用性以服务端为准。`fields` 和起止时间可省略；缩小**查询条件**可以减少下载量，`head()` 只影响本地展示。大区间建议按月使用 `download()`。
+`channel` 可选 `trades`（逐笔成交）、`orders`（逐笔委托）、`quotes`（十档行情快照）。字段、日期可用性以服务端为准。`fields` 和起止时间可省略；缩小**查询条件**可以减少下载量，`head()` 只影响本地展示。大区间建议按月使用 `download()`。
 
 ### 开盘集合竞价：查 09:15 至 09:25 的历史快照
 
@@ -91,6 +99,7 @@ else:
 - **跨日缺记录**：支持缺日报告的服务会跳过没有该证券记录的交易日，不补零。`download()` 和 `query()` 会发出 `RuntimeWarning`，可用 `client.last_missing_days` 读取最近一次查询的缺日元组（如 `('2022-06-27',)`），命中缓存也会提示。仅所选时段为空不算缺日。缺日不代表停牌或零成交。缺少源文件或读取失败仍会报错；超过 256 个缺日请分段查询。
 - **空结果**：检查代码后缀、上市日期、停牌与数据覆盖。短窗口无成交不代表整天没行情；扩大时段或换通道属于新查询，可能扣量。不要循环刷新空结果。
 - **HTTP 402**：先[检查余额或补充流量](https://level2.dataflowserver.org/products/level2/api/recharge/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=sdk_balance_help)，也可缩短日期范围、减少字段。不要反复提交原请求。
+- **HTTP 409 提示升级 SDK**：本次未受理、未扣量。按[安装说明](#安装)升级到 0.1.6 或以上并重启 Python 或 Notebook 内核。用 `python -m pip show dataflow-l2` 核对当前环境的版本，无需更换 API Key。
 - **HTTP 429**：暂停并发任务，按 `Level2Error.retry_after` 提示等待。优先串行查询；繁忙不等于没有数据。
 
 ### 交付格式与计费（0.1.5 起）
@@ -148,7 +157,7 @@ path = client.download("588080.SH", "2026-12-04", "2026-12-04",
 ```sh
 uv venv --python 3.12
 uv build --out-dir dist
-uv pip install dist/dataflow_l2-0.1.5-*.whl 'cryptography>=42' 'pandas>=2'
+uv pip install dist/dataflow_l2-0.1.6-*.whl 'cryptography>=42' 'pandas>=2'
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
