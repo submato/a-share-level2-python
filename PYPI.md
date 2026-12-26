@@ -4,7 +4,7 @@
 [在线查询和流量计费说明](https://level2.dataflowserver.org/products/level2/api/?utm_source=pypi&utm_medium=package&utm_campaign=level2_2026_q4&utm_content=a-share-level2-python)
 · [完整文档与示例](https://github.com/submato/a-share-level2-python#readme)
 
-旧版收费查询接口已停用，请用 `python -m pip install -U "dataflow-l2[pandas]>=0.1.5"` 升级并重启 Python 进程或 Notebook 内核。无需修改业务代码或 API Key。
+旧版收费查询接口已停用，请用 `python -m pip install -U "dataflow-l2[pandas]>=0.1.6"` 升级并重启 Python 进程或 Notebook 内核。无需修改业务代码或 API Key。
 需要 Python 3.11+，基础安装包含 `pyarrow>=18`。
 
 ## 先算一次大单成交额，无需密钥
@@ -32,6 +32,10 @@ print(f"{len(large)} 笔，合计 {sum(large):,.2f} 元")
 `download()` 下载 `.csv.gz`，或安装 `dataflow-l2[pandas]` 后用 `query()` 读取 DataFrame。
 
 先用一只股票、一个交易日试查。集合竞价阶段要看盘口变化，请用 `channel="quotes"`。空结果时先核对上市日期、停牌、通道和时段，不要反复刷新。HTTP 402 请[检查剩余额度](https://level2.dataflowserver.org/products/level2/api/recharge/?utm_source=pypi&utm_medium=package&utm_campaign=level2_2026_q4&utm_content=pypi_balance_help)；429 请降低并发并按 `retry_after` 等待。
+
+0.1.6 起，跨日查询遇到该证券全天无记录时保留其他交易日，发出 `RuntimeWarning`，不补零。
+通过 `client.last_missing_days` 查看缺失日期，缓存命中也会提示。缺日不代表停牌或零成交；
+仅指定时段无记录不计为缺日。缺源文件或读取异常仍会报错，超过 256 个缺日请分段查询。
 
 0.1.5 起，部分查询使用 Parquet 交付，可能提速并减少流量；小结果、部分 ETF 等仍可能使用 CSV.gz。
 按实际交付的文件字节数扣量，不按本地导出大小计算，并非每笔查询都能节省流量。

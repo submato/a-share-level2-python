@@ -88,6 +88,7 @@ else:
 
 ### 批量查询之前
 
+- **跨日缺记录**：支持缺日报告的服务会跳过没有该证券记录的交易日，不补零。`download()` 和 `query()` 会发出 `RuntimeWarning`，可用 `client.last_missing_days` 读取最近一次查询的缺日元组（如 `('2022-06-27',)`），命中缓存也会提示。仅所选时段为空不算缺日。缺日不代表停牌或零成交。缺少源文件或读取失败仍会报错；超过 256 个缺日请分段查询。
 - **空结果**：检查代码后缀、上市日期、停牌与数据覆盖。短窗口无成交不代表整天没行情；扩大时段或换通道属于新查询，可能扣量。不要循环刷新空结果。
 - **HTTP 402**：先[检查余额或补充流量](https://level2.dataflowserver.org/products/level2/api/recharge/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=sdk_balance_help)，也可缩短日期范围、减少字段。不要反复提交原请求。
 - **HTTP 429**：暂停并发任务，按 `Level2Error.retry_after` 提示等待。优先串行查询；繁忙不等于没有数据。

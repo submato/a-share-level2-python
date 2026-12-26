@@ -152,6 +152,28 @@ def _commit(part, destination):
             os.close(directory_fd)
 
 
+def _save_missing(directory, name, raw):
+    path = directory / name
+    if not raw:
+        path.unlink(missing_ok=True)
+        return
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:,[0-9]{4}-[0-9]{2}-[0-9]{2}){0,255}", raw):
+        raise Level2Error("缺失日期列表异常，未发送扣量确认。")
+    with _staging(directory) as part:
+        with part.open("wb") as out:
+            out.write(raw.encode("ascii"))
+            out.flush()
+            os.fsync(out.fileno())
+        _commit(part, path)
+
+
+def _missing(directory, name="missing-days"):
+    try:
+        return (directory / name).read_text("ascii")
+    except FileNotFoundError:
+        return ""
+
+
 def _receive(response, directory):
     request_id = response.getheader("X-Request-ID", "")
     size = response.getheader("X-Result-Bytes", "")
@@ -184,7 +206,7 @@ def _receive(response, directory):
 def _invalidate(directory, keep=None):
     # The CSV may be either the original delivery or a local Parquet export.
     # A refresh must invalidate that export even when only query() was called.
-    for name in (*_RESULTS, "converting"):
+    for name in (*_RESULTS, "converting", "missing-days"):
         path = directory / name
         if path != keep:
             path.unlink(missing_ok=True)
@@ -219,7 +241,9 @@ def _decrypt(pending, directory, size, key, ciphers):
             raise Level2Error("Unknown authenticated result format")
         _commit(part, result)
         _invalidate(directory, keep=result)
+    _save_missing(directory, "missing-days", _missing(pending.parent, "pending-days"))
     pending.unlink()
+    (pending.parent / "pending-days").unlink(missing_ok=True)
     return result
 
 
@@ -334,6 +358,17 @@ class Level2:
             if edge_origin is None else edge_origin
 
     @property
+    def last_missing_days(self):
+        """本线程上次查询中该证券无记录的交易日，不含仅时段为空的日期。"""
+        return getattr(self._metrics, "missing_days", ())
+
+    def _report_missing(self, directory):
+        raw = _missing(directory)
+        if raw:
+            self._metrics.missing_days = tuple(raw.split(","))
+            warnings.warn(f"以下交易日无该证券记录，结果未补零：{raw}", RuntimeWarning, stacklevel=4)
+
+    @property
     def last_timings(self):
         """Last download on this thread; elapsed seconds, no identifiers or credentials."""
         return dict(getattr(self._metrics, "timings", {}))
@@ -349,10 +384,13 @@ class Level2:
     @contextmanager
     def _post(self, connection, edge, path, body):
         prefix = "/level2" if edge.hostname == "level2.dataflowserver.org" else ""
-        connection.request("POST", prefix + path, body, {
+        headers = {
             "Authorization": f"Bearer {self._key}",
             "Content-Type": "application/json",
-        })
+        }
+        if prefix and path == _QUERY:
+            headers["X-Level2-Missing"] = "report"
+        connection.request("POST", prefix + path, body, headers)
         with connection.getresponse() as response:
             for item in response.getheader("Server-Timing", "").split(","):
                 match = re.fullmatch(r"(admit|export|encrypt|reserve|empty|confirm);dur=(\d{1,10}(?:\.\d+)?)",
@@ -474,6 +512,7 @@ class Level2:
     def _download(self, symbol, start_date, end_date, channel, fields, start_time, end_time,
                   refresh, *, as_csv=False):
         self._metrics.timings = {}
+        self._metrics.missing_days = ()
         if type(refresh) is not bool:
             raise ValueError("refresh must be a bool")
         edge, prefix, tag = self._cache_scope(symbol)
@@ -547,6 +586,7 @@ class Level2:
                                           RuntimeWarning, stacklevel=3)
                     self._metrics.timings["source"] = "cache"
                     self.cache_hits["empty" if hit.name == "empty" else "download"] += 1
+                    self._report_missing(hit.parent)
                     yield None if hit.name == "empty" else hit
                     return
 
@@ -561,6 +601,7 @@ class Level2:
             # Publish just before unlocking, so refreshes arriving during a
             # long CSV export or DataFrame read also join this delivery.
             locks.callback(_published, directory, recovered=bool(pending))
+            self._report_missing(directory)
             if pending and refresh:
                 _warn_recovered()
             yield path
@@ -588,10 +629,14 @@ class Level2:
             with self._post(connection, edge, _QUERY, body) as response:
                 headers = perf_counter()
                 timings["query_s"] = headers - start
+                missing = response.getheader("X-Level2-Missing-Days", "")
                 if response.status == 204:
                     empty.touch()
                     _invalidate(directory, keep=empty)
+                    _save_missing(directory, "missing-days", missing)
                     return None
+                # Keep the previous paid result's coverage until a refresh commits.
+                _save_missing(directory, "pending-days", missing)
                 pending = _receive(response, directory)
                 timings["download_s"] = perf_counter() - headers
                 if response.will_close:
@@ -625,6 +670,7 @@ class Level2:
         except Level2Error as exc:
             if exc.status == 410:
                 pending.unlink()
+                (pending.parent / "pending-days").unlink(missing_ok=True)
             raise
         finally:
             timings["confirm_s"] = perf_counter() - start

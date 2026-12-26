@@ -592,6 +592,36 @@ class Level2DownloadTests(TestCase):
                 client.clear_cache(invalid)
         self.assertEqual(self.paths(), [])
 
+    def test_reported_days_survive_confirmation_retry_and_cache_until_refresh(self):
+        client = self.client_for(edge_origin="https://level2.dataflowserver.org")
+        self.connection.getresponse.side_effect = [
+            self.query(**{"X-Level2-Missing-Days": "2025-03-03"}), response(503),
+            response(body=self.receipt), self.query(), response(body=self.receipt)]
+        with self.assertRaises(sdk.Level2Error):
+            client.download(*self.args)
+        with self.assertWarnsRegex(RuntimeWarning, "2025-03-03"):
+            path = client.download(*self.args)
+        self.assertEqual(client.last_missing_days, ("2025-03-03",))
+        with self.assertWarnsRegex(RuntimeWarning, "2025-03-03"):
+            self.assertEqual(client.download(*self.args), path)
+        self.assertEqual(self.paths(), ["/level2/v2/query", "/level2/v1/confirm", "/level2/v1/confirm"])
+        query, confirm, _ = self.connection.request.call_args_list
+        self.assertEqual(query.args[3]["X-Level2-Missing"], "report")
+        self.assertNotIn("X-Level2-Missing", confirm.args[3])
+        client.download(*self.args, refresh=True)
+        self.assertEqual(client.last_missing_days, ())
+        self.assertFalse((path.parent / "missing-days").exists())
+
+    def test_empty_range_keeps_coverage_without_confirmation(self):
+        client = self.client_for(edge_origin="https://level2.dataflowserver.org")
+        self.connection.getresponse.side_effect = [
+            response(204, **{"X-Level2-Missing-Days": "2025-03-03,2025-03-04"})]
+        for _ in range(2):
+            with self.assertWarns(RuntimeWarning):
+                self.assertTrue(client.query(*self.args).empty)
+            self.assertEqual(client.last_missing_days, self.args[1:])
+        self.assertEqual(self.paths(), ["/level2/v2/query"])
+
     def test_exact_wire_contract_and_persistent_cache(self):
         self.connection.getresponse.side_effect = [self.query(), response(body=self.receipt)]
         options = dict(fields=["price", "time"], start_time="09:30:00", end_time="11:30:00")
