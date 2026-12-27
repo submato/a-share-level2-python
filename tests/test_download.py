@@ -475,6 +475,7 @@ class Level2DownloadTests(TestCase):
 
         def check(method, path, body, headers):
             self.assertEqual(path, "/level2/v3/query")
+            self.assertEqual(headers["X-Level2-SDK-Version"], sdk.__version__)
             self.assertEqual(headers["X-Level2-Missing"], "report")
             self.assertEqual(headers["X-Level2-Partial"], "report")
             key = headers["Idempotency-Key"]
@@ -763,6 +764,8 @@ class Level2DownloadTests(TestCase):
             self.assertEqual(client.download(*self.args), path)
         self.assertEqual(self.paths(), ["/level2/v2/query", "/level2/v1/confirm", "/level2/v1/confirm"])
         query, confirm, _ = self.connection.request.call_args_list
+        self.assertEqual(query.args[3]["X-Level2-SDK-Version"], sdk.__version__)
+        self.assertNotIn("X-Level2-SDK-Version", confirm.args[3])
         self.assertEqual(query.args[3]["X-Level2-Missing"], "report")
         self.assertNotIn("X-Level2-Missing", confirm.args[3])
         client.download(*self.args, refresh=True)

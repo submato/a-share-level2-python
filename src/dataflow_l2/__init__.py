@@ -24,6 +24,7 @@ from uuid import uuid4
 
 
 __all__ = ["Level2", "Level2Error"]
+__version__ = "0.1.10"
 
 _CHUNK = 1024 * 1024
 _MAX_SAMPLE_BYTES = 1024 * 1024
@@ -611,6 +612,7 @@ class Level2:
         if direct_key:
             headers["Idempotency-Key"] = direct_key
         if direct_key or (prefix and path == _QUERY):
+            headers["X-Level2-SDK-Version"] = __version__
             headers["X-Level2-Missing"] = "report"
             headers["X-Level2-Partial"] = "report"
         connection.request("POST", prefix + path, body, headers)
