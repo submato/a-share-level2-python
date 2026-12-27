@@ -105,7 +105,18 @@ else:
 - **HTTP 409 提示升级 SDK**：本次未受理、未扣量。按[安装说明](#安装)升级到 0.1.6 或以上并重启 Python 或 Notebook 内核。用 `python -m pip show dataflow-l2` 核对当前环境的版本，无需更换 API Key。
 - **HTTP 429**：暂停并发任务，按 `Level2Error.retry_after` 提示等待。优先串行查询；繁忙不等于没有数据。
 
-### 交付格式与计费（0.1.5 起）
+<a id="v3"></a>
+
+### 可选直接交付与重试（0.1.9 起）
+
+升级不改变默认计费流程。`Level2()` 仍用 V2，收齐文件后确认扣量。仅在接受**先扣量、后传输**时使用 `Level2(delivery="v3")`。V3 通过 HTTPS 直接返回文件，无需再发确认请求。空结果不扣量，但文件未收齐也可能已经扣量。
+
+- 首次请求前，SDK 在本机缓存中保存订单标识。不会自动重发付费查询，也不会从 V3 自动回退到 V2。旧的 `.pending` 订单仍优先按原协议确认。两个模式共享已完成的缓存。
+- 断线或未收到响应时，保留原 SDK、API Key、缓存和参数，**在首次扣量后 30 分钟内**重新调用。服务端重新导出并校验订单和结果，一致时不重复扣量。不是字节级续传。跨未来日期时请使用原实际截止日；不要换用官网单文件版重试 PyPI 版订单，两者请求的交付格式不同。
+- 遇到 V3 的 409 冲突或 410 过期，请先核对历史扣量。`refresh=True` 和 `clear_cache()` 不会放弃未完成的 V3 订单。仅在确认放弃原订单、接受重新扣量并停止其他下载后，才可手动移除该异常的 `exc.retry_file` 指向的单个 `v3-retry` 文件。移除不会退款。
+- V3 的 `client.last_timings["delivered_bytes"]` 是收齐的文件大小，不代表本次新增扣量。`source="resume"` 表示沿用上次的订单标识。
+
+### 默认 V2 交付格式与计费（0.1.5 起）
 
 收费查询使用 `POST /v2/query`，确认仍使用 `POST /v1/confirm`。SDK 不会退回旧版查询接口。部分查询改用 Parquet，可能缩短下载时间、减少流量；小结果和部分 ETF 等仍可能使用 CSV.gz。**按服务端实际交付的文件字节数扣量**，与本地导出的文件大小无关。并非所有查询都会提速或节省流量。
 
@@ -134,7 +145,9 @@ for symbol, day, path in results:
 
 - 按交易日、证券输入顺序串行执行，重复代码只处理一次。每笔未缓存请求单独计费。整段下载与逐日下载的缓存键不同，不要对同一范围混用两种方式。
 - 遇错即停，异常备注标明证券与日期。保持密钥、缓存目录和查询参数不变，重新运行即可复用已完成的单日文件，优先恢复待确认回执。未收齐的单个文件需重下，不是字节级续传。
-- 查询和确认优先复用同一连接。`client.last_timings` 是当前线程最后一笔下载的本地诊断信息，不含密钥。`source` 为 `closed`、`cache`、`network` 或 `resume`。`query_s` 是等待响应头时间，`download_s` 包含接收及落盘，`confirm_s` 为确认往返，`decrypt_s` 为解密及保存。`server_*_s` 是服务端返回的分段秒数，已包含在客户端计时内，不要重复相加。
+- 连续查询时复用同一个 `Level2` 实例。每个实例最多保留一条空闲连接，下一笔请求只复用同进程、同源、空闲不足 15 秒的连接。可用 `with Level2() as client:` 或 `client.close()` 释放空闲连接。`Level2(keep_alive=False)` 关闭跨查询复用，单笔查询和确认仍可共用连接。断线不自动重发付费查询，只有已保存的同一笔确认可以重试。
+- `client.last_timings` 记录当前线程最后一次调用的诊断信息，不含密钥。`source` 为 `closed`、`cache`、`network` 或 `resume`。`query_connection_reused` 表示是否沿用上一笔的连接，`reused_connection` 表示确认时是否沿用本次查询连接。
+- 比较性能时区分首次请求、连续请求和本地缓存。`total_s` 是一次网络下载或 `query()` 返回前的总耗时（秒），包括本地转换；`query_s` 是等待响应头时间，`download_s` 包含接收及落盘，`confirm_s` 为确认往返，`decrypt_s` 为解密及保存。`frame_s` 为生成 DataFrame 耗时，`csv_s` 为 Parquet 转 CSV 或复用已转换文件的耗时。`server_*_s` 已包含在客户端耗时内，不要重复相加。批量下载只记录最后一笔，不代表整批耗时。
 
 ## 刷新或清除本地缓存（0.1.2 起）
 
@@ -160,7 +173,7 @@ path = client.download("588080.SH", "2026-12-04", "2026-12-04",
 ```sh
 uv venv --python 3.12
 uv build --out-dir dist
-uv pip install dist/dataflow_l2-0.1.8-*.whl 'cryptography>=42' 'pandas>=2'
+uv pip install dist/dataflow_l2-0.1.9-*.whl 'cryptography>=42' 'pandas>=2'
 .venv/bin/python -m unittest discover -s tests -v
 ```
 

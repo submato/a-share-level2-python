@@ -1,5 +1,5 @@
-import base64
 import csv
+import base64
 import gzip
 import json
 import os
@@ -138,6 +138,7 @@ class Level2DownloadTests(TestCase):
             frame = client.query(*self.args)
         self.assertEqual(client.last_timings["confirmed_bytes"], len(payload))
         self.assertEqual(client.last_timings["delivery_format"], "parquet")
+        self.assertGreaterEqual(client.last_timings["total_s"], client.last_timings["frame_s"])
         self.assertEqual(list(frame), list(columns))
         self.assertEqual(frame.loc[0, "time"], "093000123")
         self.assertEqual(frame.loc[0, "date"], "20250303")
@@ -153,7 +154,10 @@ class Level2DownloadTests(TestCase):
         raw, = self.cache.rglob("*.parquet")
         self.assertEqual(raw.read_bytes(), payload)
         self.assertFalse(list(self.cache.rglob("*.gz")))
-        path = self.client_for().download(*self.args)
+        path = client.download(*self.args)
+        self.assertEqual(client.last_timings["source"], "cache")
+        self.assertGreaterEqual(client.last_timings["csv_s"], 0)
+        self.assertNotIn("confirm_s", client.last_timings)
         self.assertEqual(path.suffixes, [".csv", ".gz"])
         with gzip.open(path, "rt", newline="") as stream:
             rows = list(csv.DictReader(stream))
@@ -359,7 +363,7 @@ class Level2DownloadTests(TestCase):
         self.assertTrue(client.last_timings["confirm_reconnect"])
         self.assertFalse(list(self.cache.rglob("*.pending")))
 
-    def test_http11_download_and_confirm_use_one_socket(self):
+    def test_http11_multiple_downloads_and_confirms_use_one_socket(self):
         from http.client import HTTPConnection
 
         requests = []
@@ -393,13 +397,18 @@ class Level2DownloadTests(TestCase):
             worker = Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                client = self.client_for(edge_origin=f"http://127.0.0.1:{server.server_port}")
-                self.assertEqual(client.download(*self.args).read_bytes(), self.csv)
+                with self.client_for(edge_origin=f"http://127.0.0.1:{server.server_port}") as client:
+                    self.assertEqual(client.download(*self.args).read_bytes(), self.csv)
+                    self.assertFalse(client.last_timings["query_connection_reused"])
+                    self.assertEqual(client.download("600000.SH", *self.args[1:]).read_bytes(), self.csv)
+                    self.assertTrue(client.last_timings["query_connection_reused"])
+                    self.assertGreaterEqual(client.last_timings["total_s"], client.last_timings["query_s"])
             finally:
                 server.shutdown()
                 worker.join(timeout=5)
-        self.assertEqual([p for p, _ in requests], ["/v2/query", "/v1/confirm"])
-        self.assertEqual(requests[0][1], requests[1][1])
+        self.assertEqual([p for p, _ in requests], ["/v2/query", "/v1/confirm"] * 2)
+        self.assertEqual(len({addr for _, addr in requests}), 1)
+        self.assertIsNone(client._idle)
         timings = client.last_timings
         self.assertEqual(timings["delivery_format"], "csv.gz")
         self.assertEqual(timings["confirmed_bytes"], len(self.csv))
@@ -410,6 +419,152 @@ class Level2DownloadTests(TestCase):
             self.assertGreaterEqual(timings[phase], 0)
         client.download(*self.args)
         self.assertEqual(client.last_timings, {"source": "cache"})
+
+    def test_stale_query_is_never_replayed_and_timeout_is_restored(self):
+        client = self.client_for()
+        self.connection.getresponse.side_effect = [
+            self.query(), response(body=self.receipt), RemoteDisconnected("closed during send")]
+        client.download(*self.args)
+        with patch.object(sdk.select, "select", return_value=([], [], [])):
+            with self.assertRaises(RemoteDisconnected):
+                client.download("600000.SH", *self.args[1:])
+        self.assertTrue(client.last_timings["query_connection_reused"])
+        self.connection.sock.settimeout.assert_called_with(1800)
+        self.assertIsNone(client._idle)
+        self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm", "/v2/query"])
+
+    def test_reject_idle_for_other_origin_process_age_or_peer_close(self):
+        client = self.client_for()
+        edge = sdk._edge_url(client._edge)
+        for pid, target, age, readable in [
+            (os.getpid(), sdk._edge_url("https://other.example"), 0, False),
+            (-1, edge, 0, False), (os.getpid(), edge, 16, False), (os.getpid(), edge, 0, True),
+        ]:
+            conn = Mock()
+            client._swap_idle((pid, target, sdk.perf_counter() - age, conn))
+            with patch.object(sdk.select, "select", return_value=([conn.sock] if readable else [], [], [])):
+                self.assertIsNone(client._take_idle(edge))
+            conn.close.assert_called_once()
+
+    def test_keepalive_can_be_disabled_and_incomplete_receipt_is_not_reused(self):
+        self.connection.getresponse.side_effect = [
+            self.query(), response(body=self.receipt), self.query(),
+            response(body=self.receipt, **{"Content-Length": 5000})]
+        client = self.client_for(keep_alive=False)
+        client.download(*self.args)
+        self.assertIsNone(client._idle)
+        other = self.client_for()
+        with self.assertRaisesRegex(sdk.Level2Error, "Incomplete"):
+            other.download("600000.SH", *self.args[1:])
+        self.assertIsNone(other._idle)
+        self.assertEqual(len(list(self.cache.rglob("*.pending"))), 1)
+
+    def direct(self, payload=None, fmt="csv.gz", **headers):
+        payload = self.csv if payload is None else payload
+        return response(body=payload, **{"Content-Type": "application/octet-stream",
+                                         "X-Request-ID": self.request_id,
+                                         "X-Result-Bytes": str(len(payload)),
+                                         "X-Result-Format": fmt, **headers})
+
+    def test_direct_is_explicit_and_persists_identity_before_send(self):
+        with self.assertRaises(ValueError):
+            self.client_for(delivery="auto")
+        origin = "https://level2.dataflowserver.org"
+        client = self.client_for(edge_origin=origin, delivery="v3")
+        keys = []
+
+        def check(method, path, body, headers):
+            self.assertEqual(path, "/level2/v3/query")
+            self.assertEqual(headers["X-Level2-Missing"], "report")
+            self.assertEqual(headers["X-Level2-Partial"], "report")
+            key = headers["Idempotency-Key"]
+            self.assertRegex(key, "^" + sdk._REQUEST_ID + "$")
+            state, = self.cache.rglob("v3-retry")
+            self.assertTrue(state.read_text().startswith(key + ":"))
+            self.assertNotIn("dedicated-key", state.read_text())
+            keys.append(key)
+
+        self.connection.request.side_effect = check
+        self.connection.getresponse.side_effect = [
+            RemoteDisconnected("lost"), response(503), self.direct(), self.direct()]
+        for _ in range(2):
+            with self.assertRaisesRegex(sdk.Level2Error, "可能已扣量"):
+                client.download(*self.args)
+            client = self.client_for(edge_origin=origin, delivery="v3")
+        self.assertEqual(client.clear_cache(self.args[0]), 0)
+        with self.assertRaisesRegex(sdk.Level2Error, "V3"):
+            self.client_for(edge_origin=origin).download(*self.args)
+        path = client.download(*self.args)
+        self.assertEqual(path.read_bytes(), self.csv)
+        self.assertEqual(client.last_timings["delivered_bytes"], len(self.csv))
+        self.assertEqual(client.last_timings["source"], "resume")
+        self.assertEqual(self.client_for(edge_origin=origin).download(*self.args), path)
+        self.assertEqual(len(keys), 3)
+        self.assertEqual(len(set(keys)), 1)
+        client.download(*self.args, refresh=True)
+        self.assertNotEqual(keys[0], keys[-1])
+        self.assertFalse(list(self.cache.rglob("v3-retry")))
+
+    def test_direct_failed_refresh_is_not_replaced_or_rebilled_on_409_410(self):
+        client = self.client_for(delivery="v3")
+        self.connection.getresponse.side_effect = [
+            self.direct(), self.direct(self.csv[:-2], **{"X-Result-Bytes": str(len(self.csv)),
+                                                         "Content-Length": str(len(self.csv))}),
+            response(409), response(410)]
+        path = client.download(*self.args)
+        for status in (None, 409, 410):
+            with self.assertRaises(sdk.Level2Error) as error:
+                client.download(*self.args, refresh=True)
+            self.assertEqual(error.exception.status, status)
+            self.assertTrue(error.exception.retry_file.exists())
+            self.assertEqual(path.read_bytes(), self.csv)
+        keys = [c.args[3]["Idempotency-Key"] for c in self.connection.request.call_args_list]
+        self.assertEqual(len(set(keys[1:])), 1)
+        self.assertNotEqual(keys[0], keys[1])
+        self.assertEqual(self.paths(), ["/v3/query"] * 4)
+
+    def test_direct_empty_notices_rejection_and_old_confirmation(self):
+        client = self.client_for(delivery="v3")
+        self.connection.getresponse.side_effect = [
+            self.query(), response(503), response(body=self.receipt), response(402),
+            response(204, **{"X-Level2-Missing-Days": "2025-03-03"})]
+        with self.assertRaises(sdk.Level2Error):
+            self.client_for().download(*self.args)
+        self.assertEqual(client.download(*self.args).read_bytes(), self.csv)
+        self.assertEqual(self.paths()[-1], "/v1/confirm")
+        with self.assertRaises(sdk.Level2Error) as error:
+            client.download(*self.args, refresh=True)
+        self.assertEqual(error.exception.status, 402)
+        self.assertFalse(list(self.cache.rglob("v3-retry")))
+        for refresh in (True, False):
+            with self.assertWarnsRegex(RuntimeWarning, "2025-03-03"):
+                self.assertIsNone(client.download(*self.args, refresh=refresh))
+        self.assertEqual(self.paths().count("/v3/query"), 2)
+
+    def test_direct_clipped_retry_uses_original_effective_date(self):
+        client = self.client_for(delivery="v3")
+        self.connection.getresponse.side_effect = [
+            response(body={"latest": self.args[2]}), RemoteDisconnected("lost"), self.direct()]
+        args = (*self.args[:2], "2099-12-31")
+        with self.assertWarns(RuntimeWarning), self.assertRaises(sdk.Level2Error):
+            client.download(*args)
+        with self.assertWarnsRegex(RuntimeWarning, "原截止日"):
+            self.assertEqual(client.download(*args).read_bytes(), self.csv)
+        _, first, second = self.connection.request.call_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(json.loads(first.args[2])["end_date"], self.args[2])
+
+    def test_direct_parquet_preserves_notices_and_shares_csv_export(self):
+        client = self.client_for(delivery="v3")
+        data = self.parquet(price=[3, 4])
+        item = {"code": "source_note", "level": "info", "message": "上游提示。"}
+        self.connection.getresponse.return_value = self.direct(data, "parquet", **self.notice_headers(item))
+        with self.assertWarnsRegex(RuntimeWarning, "上游提示"):
+            self.assertEqual(client.query(*self.args).price.tolist(), [3, 4])
+        with self.assertWarnsRegex(RuntimeWarning, "上游提示"):
+            path = client.download(*self.args)
+        self.assertIn(b"price", gzip.decompress(path.read_bytes()))
+        self.assertEqual(self.paths(), ["/v3/query"])
 
     def legacy_etf(self, symbol):
         prefix = sha256(b"dedicated-key").digest() + b"https://edge.example\0"

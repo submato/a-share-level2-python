@@ -6,19 +6,21 @@ import io
 import json
 import os
 import re
+import select
 import warnings
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from datetime import date, datetime, time as clock, timedelta, timezone
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPSConnection, RemoteDisconnected
 from ipaddress import ip_address
 from pathlib import Path
-from threading import local
+from threading import Lock, local
 from time import perf_counter
 from typing import Optional
 from urllib.parse import urlsplit
 from urllib.request import urlopen
+from uuid import uuid4
 
 
 __all__ = ["Level2", "Level2Error"]
@@ -28,6 +30,8 @@ _MAX_SAMPLE_BYTES = 1024 * 1024
 _SITE = "https://level2.dataflowserver.org"
 _REQUEST_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 _QUERY = "/v2/query"
+_DIRECT = "/v3/query"
+_DIRECT_FORMAT = "adaptive"
 _RESULTS = ("result.parquet", "result.csv.gz", "empty")
 _TEXT = ("万得代码", "交易所代码", "自然日", "时间", "成交代码", "委托代码", "BS标志",
          "wind_code", "ex_code", "date", "time", "trade_code", "order_code", "order_type",
@@ -97,6 +101,8 @@ def _check_options(channel, fields, start_time, end_time):
 class Level2Error(RuntimeError):
     """An edge request failed or returned an invalid result."""
 
+    retry_file = None
+
     def __init__(self, message, status=None, *, retry_after=None):
         self.status = status
         self.retry_after = retry_after
@@ -157,6 +163,13 @@ def _commit(part, destination):
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+
+
+def _read_receipt(response):
+    raw = response.read(65537)
+    if len(raw) > 65536 or response.length or not response.isclosed():
+        raise Level2Error("Incomplete or oversized confirmation receipt")
+    return json.loads(raw)
 
 
 _PARTIAL_DAY = r"[0-9]{4}-[0-9]{2}-[0-9]{2}:[1-9][0-9]{0,9}(?:@[0-9]{9})?"
@@ -246,6 +259,58 @@ def _invalidate(directory, keep=None):
         path = directory / name
         if path != keep:
             path.unlink(missing_ok=True)
+
+
+def _direct_key(directory, body):
+    # Use the same query lock as V2. Persist before the first socket write:
+    # even losing *all* response headers doesn't imply a failed charge.
+    marker = directory / "v3-retry"
+    fingerprint = sha256(_DIRECT_FORMAT.encode() + b"\0" + body).hexdigest()
+    try:
+        state = marker.read_text("ascii")
+    except FileNotFoundError:
+        key = str(uuid4())
+        _save_missing(directory, marker.name, f"{key}:{fingerprint}")
+        return key, False
+    key, _, saved = state.partition(":")
+    if not re.fullmatch(_REQUEST_ID, key) or saved != fingerprint:
+        raise Level2Error("V3 重试记录异常或交付格式不同。请用原 SDK、原参数和缓存核对订单，未发起新查询。")
+    return key, True
+
+
+def _receive_direct(response, directory):
+    size = response.getheader("X-Result-Bytes", "")
+    fmt = response.getheader("X-Result-Format", "")
+    if (response.getheader("Content-Type", "").split(";")[0].strip().lower() != "application/octet-stream"
+            or not re.fullmatch(_REQUEST_ID, response.getheader("X-Request-ID", ""))
+            or not re.fullmatch(r"[1-9][0-9]{0,18}", size)
+            or response.getheader("Content-Length") != size or response.getheader("Transfer-Encoding")
+            or response.getheader("Content-Encoding", "identity") != "identity"
+            or fmt not in ("csv.gz", "parquet") or (_DIRECT_FORMAT == "csv.gz" and fmt != "csv.gz")):
+        raise Level2Error("V3 交付信息异常。")
+    result = directory / ("result." + fmt)
+    remaining = int(size)
+    with _staging(directory) as part:
+        with part.open("wb") as out:
+            while remaining:
+                chunk = response.read(min(remaining, _CHUNK))
+                if not chunk:
+                    raise Level2Error("V3 文件未收齐。")
+                out.write(chunk)
+                remaining -= len(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        with part.open("rb") as src:
+            if fmt == "parquet":
+                if int(size) < 12 or src.read(4) != b"PAR1":
+                    raise Level2Error("V3 Parquet 文件异常。")
+                src.seek(-4, 2)
+                if src.read(4) != b"PAR1":
+                    raise Level2Error("V3 Parquet 文件异常。")
+            elif int(size) < 18 or src.read(3) != b"\x1f\x8b\x08":
+                raise Level2Error("V3 CSV.gz 文件异常。")
+        _commit(part, result)
+    return result
 
 
 def _decrypt(pending, directory, size, key, ciphers):
@@ -384,11 +449,19 @@ def _warn_recovered():
 
 
 class Level2:
-    def __init__(self, origin=_SITE, cache_dir=None, *, api_key=None, edge_origin=None, sample_client="sdk"):
+    def __init__(self, origin=_SITE, cache_dir=None, *, api_key=None, edge_origin=None, sample_client="sdk",
+                 keep_alive=True, delivery="v2"):
+        """V2 confirms after receipt. Opt-in V3 charges before the response is sent."""
+        if delivery not in ("v2", "v3") or type(keep_alive) is not bool:
+            raise ValueError("delivery must be 'v2' or 'v3'; keep_alive must be a bool")
+        self._delivery = delivery
         if sample_client not in ("sdk", "mcp", None):
             raise ValueError("sample_client must be sdk, mcp or None")
         self._sample_client = sample_client if origin.rstrip("/") == _SITE else None
         self._metrics = local()
+        self._keep_alive = keep_alive
+        self._idle_lock = Lock()
+        self._idle = None
         self.cache_hits = {"sample": 0, "download": 0, "empty": 0}
         self._samples = origin.rstrip("/") + "/products/level2/api/sample"
         self.base = self._samples + "/v2"
@@ -454,6 +527,42 @@ class Level2:
         """Last download on this thread; elapsed seconds, no identifiers or credentials."""
         return dict(getattr(self._metrics, "timings", {}))
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _swap_idle(self, entry):
+        # A single client-wide slot. Concurrent callers never share a live request.
+        with self._idle_lock:
+            old, self._idle = self._idle, entry
+        return old
+
+    def close(self):
+        """Close the idle connection without interrupting any active download."""
+        old = self._swap_idle(None)
+        if old:
+            old[-1].close()
+
+    def _take_idle(self, edge):
+        old = self._swap_idle(None)
+        if not old:
+            return None
+        pid, target, released, conn = old
+        try:
+            # Readability on an idle HTTP/1.1 socket can mean a peer FIN.
+            sock = conn.sock
+            if (pid == os.getpid() and edge == target and perf_counter() - released < 15
+                    and sock is not None and not select.select([sock], [], [], 0)[0]):
+                conn.timeout = 1800
+                sock.settimeout(conn.timeout)
+                return conn
+        except (OSError, TypeError, ValueError):
+            pass
+        conn.close()
+        return None
+
     @staticmethod
     def _connection(edge, timeout):
         # http.client never follows redirects, including 307/308 POST redirects.
@@ -493,23 +602,25 @@ class Level2:
         return latest
 
     @contextmanager
-    def _post(self, connection, edge, path, body):
+    def _post(self, connection, edge, path, body, *, direct_key=None):
         prefix = "/level2" if edge.hostname == "level2.dataflowserver.org" else ""
         headers = {
             "Authorization": f"Bearer {self._key}",
             "Content-Type": "application/json",
         }
-        if prefix and path == _QUERY:
+        if direct_key:
+            headers["Idempotency-Key"] = direct_key
+        if direct_key or (prefix and path == _QUERY):
             headers["X-Level2-Missing"] = "report"
             headers["X-Level2-Partial"] = "report"
         connection.request("POST", prefix + path, body, headers)
         with connection.getresponse() as response:
             for item in response.getheader("Server-Timing", "").split(","):
-                match = re.fullmatch(r"(admit|export|encrypt|reserve|empty|confirm);dur=(\d{1,10}(?:\.\d+)?)",
+                match = re.fullmatch(r"(admit|export|encrypt|reserve|empty|confirm|digest|charge);dur=(\d{1,10}(?:\.\d+)?)",
                                      item.strip(), re.ASCII)
                 if match:
                     self._metrics.timings[f"server_{match[1]}_s"] = float(match[2]) / 1000
-            if response.status != 200 and not (path == _QUERY and response.status == 204):
+            if response.status != 200 and not (path in (_QUERY, _DIRECT) and response.status == 204):
                 try:
                     error = json.loads(response.read(65536))
                 except ValueError:
@@ -517,12 +628,12 @@ class Level2:
                 message = error.get("error") if isinstance(error, dict) else None
                 if not isinstance(message, str) or self._key in message:
                     message = None
-                if path == _QUERY and response.status == 402 and edge.hostname == "level2.dataflowserver.org":
+                if path in (_QUERY, _DIRECT) and response.status == 402 and edge.hostname == "level2.dataflowserver.org":
                     hint = ("可用流量不足，请缩小查询范围，或查看余额与充值："
                             f"{_SITE}/products/level2/api/recharge/?utm_source=python_sdk"
                             "&utm_medium=client&utm_campaign=level2_2026_q4&utm_content=query_402")
                     raise Level2Error(f"{message}\n{hint}" if message else hint, 402)
-                if (path == _QUERY and response.status == 429 and isinstance(error, dict)
+                if (path in (_QUERY, _DIRECT) and response.status == 429 and isinstance(error, dict)
                         and error.get("code") == "query_busy"):
                     delay = error.get("retry_after")
                     if type(delay) is not int or not 1 <= delay <= 3600:
@@ -586,11 +697,18 @@ class Level2:
 
         refresh=True bypasses completed results and may consume traffic again.
         Retry with identical arguments and the same cache to resume a lost confirmation.
-        A 410 means the 30-minute reservation expired; another call can issue a fresh query.
+        For V3, a 410 means the retry expired; check billing before starting a new order.
         """
+        started = perf_counter()
         with self._download(symbol, start_date, end_date, channel, fields, start_time, end_time,
                             refresh, as_csv=True) as path:
-            return _as_csv(path)
+            converting = perf_counter()
+            result = _as_csv(path)
+            if path is not None and path.suffix == ".parquet":
+                self._metrics.timings["csv_s"] = perf_counter() - converting
+        if self._metrics.timings["source"] in ("network", "resume"):
+            self._metrics.timings["total_s"] = perf_counter() - started
+        return result
 
     def download_batch(self, symbols, start_date, end_date, channel="trades", *,
                        fields=None, start_time=None, end_time=None):
@@ -638,11 +756,7 @@ class Level2:
             raise ValueError("refresh must be a bool")
         edge, prefix, tag = self._cache_scope(symbol)
         _check_options(channel, fields, start_time, end_time)
-        end_date = self._effective_end(start_date, end_date, channel)
-        if next(_trading_days(start_date, end_date), None) is None:
-            self._metrics.timings["source"] = "closed"
-            yield None
-            return
+        _date_range(start_date, end_date)
         query = dict(symbol=symbol, start_date=start_date, end_date=end_date, channel=channel)
         options = dict(fields=fields, start_time=start_time, end_time=end_time)
         query.update({name: value for name, value in options.items() if value is not None})
@@ -652,8 +766,7 @@ class Level2:
             return json.dumps(dict(query, symbol=name), sort_keys=True, separators=(",", ":"),
                               allow_nan=False).encode()
 
-        # Keep the original wire request. Only Shanghai ETFs share a cache key.
-        body = encode(symbol)
+        # Only Shanghai ETFs share a cache key. V3 also pins the wire spelling.
         name = symbol.strip().upper()
         aliases = []
         if name.startswith(("51", "56", "58")) and not name.endswith(".BJ"):
@@ -663,6 +776,25 @@ class Level2:
             name = code + ".SH"
         else:
             name = symbol
+        # A newly published session must not turn a retry into a longer paid query.
+        requested = root / sha256(prefix + encode(name)).hexdigest()
+        pinned = _missing(requested, "v3-end")
+        if pinned and re.fullmatch(r"\d{4}-\d{2}-\d{2}", pinned) and start_date <= pinned < end_date:
+            query["end_date"] = pinned
+            target = root / sha256(prefix + encode(name)).hexdigest()
+            if not (target / "v3-retry").exists():
+                pinned = ""
+        else:
+            pinned = ""
+        if pinned:
+            self._report_notices("", [{"code": "end_clipped", "level": "warning",
+                                       "message": f"正在恢复 V3 订单，沿用原截止日 {pinned}。"}])
+        query["end_date"] = pinned or self._effective_end(start_date, end_date, channel)
+        if next(_trading_days(start_date, query["end_date"]), None) is None:
+            self._metrics.timings["source"] = "closed"
+            yield None
+            return
+        body = encode(name if self._delivery == "v3" else symbol)
         directory = root / sha256(prefix + encode(name)).hexdigest()
         before = _generation(directory) if refresh else None
         with ExitStack() as locks:
@@ -684,10 +816,13 @@ class Level2:
                     marker.touch()
                 pending.extend(p for p in entry.iterdir() if p.suffix == ".pending")
 
+            direct_retry = (directory / "v3-retry").exists()
+            if direct_retry and (pending or self._delivery != "v3"):
+                raise Level2Error("有未完成的 V3 订单，请先用原 SDK 和 delivery='v3' 恢复并核对扣量。")
             current = _generation(directory)
             joined = refresh and current is not None and before != current
             retry_export = as_csv and (directory / "converting").is_file()
-            if not pending and (not refresh or joined or retry_export):
+            if not pending and not direct_retry and (not refresh or joined or retry_export):
                 # Before 0.1.3 multiple spellings could each hold a result.
                 # Once a new result is published, never revive an older alias.
                 candidates = directories if current is None else [directory]
@@ -715,26 +850,85 @@ class Level2:
             if len(pending) > 1:
                 # Different legacy spellings could have separate reservations.
                 # Never confirm more than the one explicitly requested.
-                requested = root / sha256(prefix + body).hexdigest()
-                pending = [p for p in pending if p.parent == requested]
+                original = root / sha256(prefix + encode(symbol)).hexdigest()
+                pending = [p for p in pending if p.parent == original]
                 if len(pending) != 1:
                     raise Level2Error("存在多笔待确认下载，请保留缓存，用原证券写法重试并核对历史扣量。")
+            if self._delivery == "v3" and not pending and requested != directory:
+                with _locked(requested):
+                    _save_missing(requested, "v3-end", query["end_date"])
             path = self._fetch(edge, body, directory, pending[0] if pending else None)
             # Publish just before unlocking, so refreshes arriving during a
             # long CSV export or DataFrame read also join this delivery.
-            locks.callback(_published, directory, recovered=bool(pending))
+            locks.callback(_published, directory, recovered=bool(pending or direct_retry))
             self._report_missing(directory)
             if pending and refresh:
                 _warn_recovered()
             yield path
 
+    def _direct(self, connection, edge, body, directory, timings):
+        marker = directory / "v3-retry"
+        key, retry = _direct_key(directory, body)
+        timings.update(source="resume" if retry else "network", protocol="v3")
+        start = perf_counter()
+        try:
+            with self._post(connection, edge, _DIRECT, body, direct_key=key) as response:
+                headers = perf_counter()
+                timings["query_s"] = headers - start
+                missing, partial = _coverage_headers(response)
+                notices = self._notice_header(response)
+                if response.status == 204:
+                    response.read()
+                    result = directory / "empty"
+                    result.touch()
+                else:
+                    result = _receive_direct(response, directory)
+                    timings.update(download_s=perf_counter() - headers,
+                                   delivery_format=response.getheader("X-Result-Format"),
+                                   delivered_bytes=int(response.getheader("X-Result-Bytes")))
+                _invalidate(directory, keep=result)
+                _save_missing(directory, "missing-days", missing)
+                _save_missing(directory, "result-partial", partial)
+                _save_missing(directory, "result-warnings", notices)
+                marker.unlink()
+                return None if result.name == "empty" else result
+        except (OSError, HTTPException, Level2Error) as exc:
+            status = getattr(exc, "status", None)
+            if not retry and status in (400, 401, 402, 403, 404, 422, 429):
+                marker.unlink()
+                raise
+            hint = ("V3 重试冲突或已过期，请先核对历史扣量，未自动新建订单。" if status in (409, 410)
+                    else "V3 可能已扣量。请保留缓存，30 分钟内用相同密钥、实际日期和参数重试。")
+            error = Level2Error(hint, status, retry_after=getattr(exc, "retry_after", None))
+            error.retry_file = marker
+            raise error from None
+
     def _fetch(self, edge, body, directory, pending):
-        from cryptography.hazmat.primitives import ciphers
+        direct = self._delivery == "v3" and not pending
+        if not direct:
+            from cryptography.hazmat.primitives import ciphers
 
         timings = self._metrics.timings
         timings["source"] = "resume" if pending else "network"
-        with closing(self._connection(edge, 45 if pending else 1800)) as connection:
-            return self._transfer(connection, edge, body, directory, pending, timings, ciphers)
+        connection = self._take_idle(edge) if not pending and self._keep_alive else None
+        if not pending:
+            timings["query_connection_reused"] = connection is not None
+        if connection is None:
+            connection = self._connection(edge, 45 if pending else 1800)
+        try:
+            if direct:
+                result = self._direct(connection, edge, body, directory, timings)
+            else:
+                result = self._transfer(connection, edge, body, directory, pending, timings, ciphers)
+            if self._keep_alive and connection.sock is not None:
+                old = self._swap_idle((os.getpid(), edge, perf_counter(), connection))
+                connection = None
+                if old:
+                    old[-1].close()
+            return result
+        finally:
+            if connection is not None:
+                connection.close()
 
     def _transfer(self, connection, edge, body, directory, pending, timings, ciphers):
         empty = directory / "empty"
@@ -754,6 +948,7 @@ class Level2:
                 missing, partial = _coverage_headers(response)
                 notices = self._notice_header(response)
                 if response.status == 204:
+                    response.read()
                     empty.touch()
                     _invalidate(directory, keep=empty)
                     _save_missing(directory, "missing-days", missing)
@@ -775,7 +970,7 @@ class Level2:
         if not re.fullmatch(_REQUEST_ID, request_id) or pending.stat().st_size != int(size) + 28:
             raise Level2Error("Invalid pending result; cannot safely retry")
         confirmation = json.dumps({"request_id": request_id, "sha256": checksum}).encode()
-        # Only reuse a socket within this download. Never replay the query.
+        # Only a persisted confirmation may be replayed, never the query.
         start = perf_counter()
         connection.timeout = 45
         timings["reused_connection"] = reused
@@ -784,7 +979,7 @@ class Level2:
                 if reused:
                     connection.sock.settimeout(45)
                 with self._post(connection, edge, "/v1/confirm", confirmation) as response:
-                    receipt = json.loads(response.read(65536))
+                    receipt = _read_receipt(response)
             except (RemoteDisconnected, BrokenPipeError):
                 if not reused:
                     raise
@@ -793,7 +988,7 @@ class Level2:
                 connection.close()
                 timings["confirm_reconnect"] = True
                 with self._post(connection, edge, "/v1/confirm", confirmation) as response:
-                    receipt = json.loads(response.read(65536))
+                    receipt = _read_receipt(response)
         except Level2Error as exc:
             if exc.status == 410:
                 pending.unlink()
@@ -818,12 +1013,18 @@ class Level2:
     def query(self, symbol, start_date, end_date, channel="trades", *,
               fields=None, start_time=None, end_time=None, refresh=False):
         """Read a DataFrame. As with download(), refresh=True may consume traffic again."""
+        started = perf_counter()
         # Fail before any billable request when the optional dependency is missing.
         import pandas as pd
 
         # Keep the query lock until pandas finishes opening and reading the file.
         with self._download(symbol, start_date, end_date, channel, fields, start_time, end_time, refresh) as path:
-            return self._frame(pd, path, fields)
+            reading = perf_counter()
+            frame = self._frame(pd, path, fields)
+            frame_s = perf_counter() - reading
+        if self.last_timings.get("source") in ("network", "resume", "cache"):
+            self._metrics.timings.update(frame_s=frame_s, total_s=perf_counter() - started)
+        return frame
 
     @staticmethod
     def _frame(pd, path, fields):

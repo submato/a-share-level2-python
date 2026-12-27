@@ -33,6 +33,14 @@ print(f"{len(large)} 笔，合计 {sum(large):,.2f} 元")
 
 先用一只股票、一个交易日试查。集合竞价阶段要看盘口变化，请用 `channel="quotes"`。空结果时先核对上市日期、停牌、通道和时段，不要反复刷新。HTTP 402 请[检查剩余额度](https://level2.dataflowserver.org/products/level2/api/recharge/?utm_source=pypi&utm_medium=package&utm_campaign=level2_2026_q4&utm_content=pypi_balance_help)；429 请降低并发并按 `retry_after` 等待。
 
+**0.1.9 可选升级。** `Level2()` 默认仍使用 V2，收齐后确认扣量。同一实例可跨查询复用 HTTPS 连接；
+使用 `with Level2() as client:` 自动释放，或用 `Level2(keep_alive=False)` 关闭跨查询复用。
+
+只有显式使用 `Level2(delivery="v3")` 才启用直接交付。**V3 在发送文件前扣量，断线也可能已扣量。**
+不自动重发或回退 V2。请在首次扣量后 30 分钟内用同一 SDK、密钥、缓存、参数和实际截止日重试；
+相同订单、相同结果不重复扣量。409 冲突或 410 过期时先核对历史扣量，不要清缓存重新下单。
+已保存的旧版待确认订单仍优先按原协议处理。详见 [V3 交付与重试](https://github.com/submato/a-share-level2-python#v3)。
+
 0.1.8 增加通用服务端提示，不强制升级。`client.last_warnings` 返回本线程最近一次查询的提示元组，每项含 `code`、`level`、`message` 和可选的 `details`。请按 `code` 判断，文案可能调整。缓存命中重放交付时的提示，不额外联网获取文案。
 
 0.1.7 起，纯未来日期直接报错，不扣量。结束日期在未来时先联网获取该通道最新可用交易日，提示并以实际截止日查询或读取缓存。新数据发布后区间变长，整段重查可能重新扣量。按北京时间判断。
