@@ -62,6 +62,9 @@ class Level2DownloadTests(TestCase):
         self.receipt = {"key": key.hex(), "bytes": len(self.csv)}
 
     def client_for(self, **kwargs):
+        if kwargs.get("edge_origin") != sdk._SITE:
+            # The private fixture serves the old encrypted transport.
+            kwargs.setdefault("delivery", "v2")
         return sdk.Level2("https://china.example", self.cache, **kwargs)
 
     def query(self, wire=None, **overrides):
@@ -104,7 +107,7 @@ class Level2DownloadTests(TestCase):
         self.assertIn("https://level2.dataflowserver.org/products/level2/api/recharge/?", str(caught.exception))
         self.assertNotIn("dedicated-key", str(caught.exception))
         self.assertNotIn(self.args[0], str(caught.exception))
-        self.assertEqual(self.paths(), ["/level2/v2/query"])
+        self.assertEqual(self.paths(), ["/level2/v3/query"])
         with self.assertRaises(sdk.Level2Error) as custom:
             self.client_for().download(*self.args)
         self.assertNotIn("recharge", str(custom.exception))
@@ -175,10 +178,21 @@ class Level2DownloadTests(TestCase):
         self.assertFalse(raw.exists())
         self.assertEqual(self.paths(), ["/v2/query", "/v1/confirm"] * 2)
 
+    def legacy_pending(self, client, response):
+        _, prefix, _ = client._cache_scope(self.args[0])
+        body = dict(symbol=self.args[0], start_date=self.args[1], end_date=self.args[2], channel="trades")
+        wire = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+        directory = self.cache / "v1" / sha256(prefix + wire).hexdigest()
+        directory.mkdir(parents=True)
+        with response:
+            sdk._receive(response, directory)
+        return directory
+
     def test_public_prefix_and_parquet_lost_confirmation_only_retries_receipt(self):
         query, receipt = self.delivery(self.parquet(time=[93000000]))
-        self.connection.getresponse.side_effect = [query, TimeoutError(), receipt]
+        self.connection.getresponse.side_effect = [TimeoutError(), receipt]
         client = self.client_for(edge_origin="https://level2.dataflowserver.org")
+        self.legacy_pending(client, query)
         with self.assertRaises(TimeoutError):
             client.query(*self.args)
         pending, = self.cache.rglob("*.pending")
@@ -187,8 +201,8 @@ class Level2DownloadTests(TestCase):
         self.assertFalse(pending.exists())
         self.assertEqual(client.query(*self.args).loc[0, "time"], "093000000")
         self.assertTrue(path.is_file())
-        self.assertEqual(self.paths(), ["/level2/v2/query", "/level2/v1/confirm", "/level2/v1/confirm"])
-        _, first, retry = self.connection.request.call_args_list
+        self.assertEqual(self.paths(), ["/level2/v1/confirm"] * 2)
+        first, retry = self.connection.request.call_args_list
         self.assertEqual(first, retry)
 
     def test_old_gzip_cache_then_parquet_refresh_invalidates_each_old_export(self):
@@ -466,11 +480,11 @@ class Level2DownloadTests(TestCase):
                                          "X-Result-Bytes": str(len(payload)),
                                          "X-Result-Format": fmt, **headers})
 
-    def test_direct_is_explicit_and_persists_identity_before_send(self):
+    def test_official_default_is_direct_and_persists_identity_before_send(self):
         with self.assertRaises(ValueError):
             self.client_for(delivery="auto")
         origin = "https://level2.dataflowserver.org"
-        client = self.client_for(edge_origin=origin, delivery="v3")
+        client = self.client_for(edge_origin=origin)
         keys = []
 
         def check(method, path, body, headers):
@@ -491,10 +505,10 @@ class Level2DownloadTests(TestCase):
         for _ in range(2):
             with self.assertRaisesRegex(sdk.Level2Error, "可能已扣量"):
                 client.download(*self.args)
-            client = self.client_for(edge_origin=origin, delivery="v3")
+            client = self.client_for(edge_origin=origin)
         self.assertEqual(client.clear_cache(self.args[0]), 0)
-        with self.assertRaisesRegex(sdk.Level2Error, "V3"):
-            self.client_for(edge_origin=origin).download(*self.args)
+        with self.assertRaisesRegex(sdk.Level2Error, "未完成的订单"):
+            self.client_for(edge_origin=origin, delivery="v2").download(*self.args)
         path = client.download(*self.args)
         self.assertEqual(path.read_bytes(), self.csv)
         self.assertEqual(client.last_timings["delivered_bytes"], len(self.csv))
@@ -505,6 +519,22 @@ class Level2DownloadTests(TestCase):
         client.download(*self.args, refresh=True)
         self.assertNotEqual(keys[0], keys[-1])
         self.assertFalse(list(self.cache.rglob("v3-retry")))
+
+    def test_official_does_not_downgrade_or_retry_a_rejected_export(self):
+        with patch.dict(os.environ, LEVEL2_EDGE_ORIGIN=sdk._SITE):
+            with self.assertRaisesRegex(sdk.Level2Error, "旧下载方式"):
+                sdk.Level2(cache_dir=self.cache, delivery="v2").download(*self.args)
+            self.assertFalse(self.paths())
+            client = sdk.Level2(cache_dir=self.cache)
+            self.connection.getresponse.side_effect = [
+                response(503, {"code": "export_failed", "error": "文件未就绪。本次未扣流量。"}),
+                self.direct()]
+            with self.assertRaisesRegex(sdk.Level2Error, "未扣流量"):
+                client.download(*self.args)
+            self.assertEqual(self.paths(), ["/level2/v3/query"])
+            self.assertFalse(list(self.cache.rglob("v3-retry")))
+            self.assertEqual(client.download(*self.args).read_bytes(), self.csv)
+            self.assertEqual(self.paths(), ["/level2/v3/query"] * 2)
 
     def test_direct_failed_refresh_is_not_replaced_or_rebilled_on_409_410(self):
         client = self.client_for(delivery="v3")
@@ -752,9 +782,9 @@ class Level2DownloadTests(TestCase):
 
     def test_reported_days_survive_confirmation_retry_and_cache_until_refresh(self):
         client = self.client_for(edge_origin="https://level2.dataflowserver.org")
-        self.connection.getresponse.side_effect = [
-            self.query(**{"X-Level2-Missing-Days": "2025-03-03"}), response(503),
-            response(body=self.receipt), self.query(), response(body=self.receipt)]
+        directory = self.legacy_pending(client, self.query())
+        (directory / "pending-days").write_text("2025-03-03")
+        self.connection.getresponse.side_effect = [response(503), response(body=self.receipt), self.direct()]
         with self.assertRaises(sdk.Level2Error):
             client.download(*self.args)
         with self.assertWarnsRegex(RuntimeWarning, "2025-03-03"):
@@ -762,11 +792,10 @@ class Level2DownloadTests(TestCase):
         self.assertEqual(client.last_missing_days, ("2025-03-03",))
         with self.assertWarnsRegex(RuntimeWarning, "2025-03-03"):
             self.assertEqual(client.download(*self.args), path)
-        self.assertEqual(self.paths(), ["/level2/v2/query", "/level2/v1/confirm", "/level2/v1/confirm"])
-        query, confirm, _ = self.connection.request.call_args_list
-        self.assertEqual(query.args[3]["X-Level2-SDK-Version"], sdk.__version__)
+        self.assertEqual(self.paths(), ["/level2/v1/confirm"] * 2)
+        confirm, retry = self.connection.request.call_args_list
+        self.assertEqual(confirm, retry)
         self.assertNotIn("X-Level2-SDK-Version", confirm.args[3])
-        self.assertEqual(query.args[3]["X-Level2-Missing"], "report")
         self.assertNotIn("X-Level2-Missing", confirm.args[3])
         client.download(*self.args, refresh=True)
         self.assertEqual(client.last_missing_days, ())
@@ -785,8 +814,7 @@ class Level2DownloadTests(TestCase):
         headers = self.notice_headers(notice, partial)
         headers["X-Level2-Partial-Days"] = "2025-03-03:4"
         self.connection.getresponse.side_effect = [
-            self.query(**headers), response(503), response(body=self.receipt),
-            self.query(), response(body=self.receipt)]
+            response(503), self.direct(**headers), self.direct()]
         with self.assertRaises(sdk.Level2Error):
             client.download(*self.args)
         for _ in range(2):
@@ -798,7 +826,7 @@ class Level2DownloadTests(TestCase):
             self.assertEqual(client.last_warnings, (notice, partial))
             client.last_warnings[0]["details"].clear()
             self.assertEqual(client.last_warnings[0], notice)
-        self.assertEqual(len(self.paths()), 3)
+        self.assertEqual(self.paths(), ["/level2/v3/query"] * 2)
         client.download(*self.args, refresh=True)
         self.assertEqual(client.last_warnings, ())
 
@@ -834,8 +862,8 @@ class Level2DownloadTests(TestCase):
         args = ("600489.SH", "2026-12-24", "2026-12-31", "orders")
         info = {"latest": "2026-12-25"}
         self.connection.getresponse.side_effect = [
-            response(body=info), self.query(), response(body=self.receipt), response(body=info),
-            response(body={"latest": "2026-12-28"}), self.query(), response(body=self.receipt)]
+            response(body=info), self.direct(), response(body=info),
+            response(body={"latest": "2026-12-28"}), self.direct()]
         with patch.object(sdk, "datetime") as now:
             now.now.return_value.date.return_value = sdk.date(2026, 12, 27)
             with self.assertRaisesRegex(sdk.Level2Error, "未来日期"):
@@ -852,14 +880,14 @@ class Level2DownloadTests(TestCase):
                 self.assertNotEqual(client.download(*args), path)
         self.assertEqual(self.paths()[0], "/level2/v1/availability/orders?end_date=2026-12-31")
         self.assertEqual([json.loads(c.args[2])["end_date"] for c in self.connection.request.call_args_list
-                          if c.args[1] == "/level2/v2/query"], ["2026-12-25", "2026-12-28"])
+                          if c.args[1] == "/level2/v3/query"], ["2026-12-25", "2026-12-28"])
 
-    def test_partial_rows_survive_confirmation_retry_and_cache_until_refresh(self):
+    def test_partial_rows_survive_delivery_retry_and_cache_until_refresh(self):
         client = self.client_for(edge_origin="https://level2.dataflowserver.org")
         args = ("600489.SH", "2021-04-26", "2021-04-26")
         self.connection.getresponse.side_effect = [
-            self.query(**{"X-Level2-Partial-Days": "2021-04-26:4@102056330"}), response(503),
-            response(body=self.receipt), self.query(), response(body=self.receipt)]
+            response(503), self.direct(**{"X-Level2-Partial-Days": "2021-04-26:4@102056330"}),
+            self.direct()]
         with self.assertRaises(sdk.Level2Error):
             client.download(*args)
         for _ in range(2):
@@ -867,21 +895,21 @@ class Level2DownloadTests(TestCase):
                 self.assertEqual(client.download(*args).read_bytes(), self.csv)
             self.assertEqual(client.last_dropped_rows, {"2021-04-26": 4})
             self.assertEqual(client.last_missing_days, ())
-        query, confirm, _ = self.connection.request.call_args_list
-        self.assertEqual(query.args[3]["X-Level2-Partial"], "report")
-        self.assertNotIn("X-Level2-Partial", confirm.args[3])
+        first, retry = self.connection.request.call_args_list
+        self.assertEqual(first, retry)
+        self.assertEqual(first.args[3]["X-Level2-Partial"], "report")
         client.download(*args, refresh=True)
         self.assertEqual(client.last_dropped_rows, {})
 
     def test_malformed_partial_refresh_never_replaces_paid_cache(self):
         client = self.client_for(edge_origin="https://level2.dataflowserver.org")
         self.connection.getresponse.side_effect = [
-            self.query(), response(body=self.receipt), response(204, **{"X-Level2-Partial-Days": "bad"})]
+            self.direct(), response(204, **{"X-Level2-Partial-Days": "bad"})]
         path = client.download(*self.args)
-        with self.assertRaisesRegex(sdk.Level2Error, "异常记录列表"):
+        with self.assertRaisesRegex(sdk.Level2Error, "可能已扣量"):
             client.download(*self.args, refresh=True)
-        self.assertEqual(client.download(*self.args), path)
         self.assertEqual(path.read_bytes(), self.csv)
+        self.assertEqual(len(list(self.cache.rglob("v3-retry"))), 1)
 
     def test_empty_range_keeps_coverage_without_confirmation(self):
         client = self.client_for(edge_origin="https://level2.dataflowserver.org")
@@ -891,7 +919,7 @@ class Level2DownloadTests(TestCase):
             with self.assertWarns(RuntimeWarning):
                 self.assertTrue(client.query(*self.args).empty)
             self.assertEqual(client.last_missing_days, self.args[1:])
-        self.assertEqual(self.paths(), ["/level2/v2/query"])
+        self.assertEqual(self.paths(), ["/level2/v3/query"])
 
     def test_exact_wire_contract_and_persistent_cache(self):
         self.connection.getresponse.side_effect = [self.query(), response(body=self.receipt)]

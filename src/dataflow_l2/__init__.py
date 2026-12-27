@@ -24,7 +24,7 @@ from uuid import uuid4
 
 
 __all__ = ["Level2", "Level2Error"]
-__version__ = "0.1.10"
+__version__ = "0.1.11"
 
 _CHUNK = 1024 * 1024
 _MAX_SAMPLE_BYTES = 1024 * 1024
@@ -275,7 +275,7 @@ def _direct_key(directory, body):
         return key, False
     key, _, saved = state.partition(":")
     if not re.fullmatch(_REQUEST_ID, key) or saved != fingerprint:
-        raise Level2Error("V3 重试记录异常或交付格式不同。请用原 SDK、原参数和缓存核对订单，未发起新查询。")
+        raise Level2Error("重试记录异常或交付格式不同。请用原 SDK、原参数和缓存核对订单，未发起新查询。")
     return key, True
 
 
@@ -288,7 +288,7 @@ def _receive_direct(response, directory):
             or response.getheader("Content-Length") != size or response.getheader("Transfer-Encoding")
             or response.getheader("Content-Encoding", "identity") != "identity"
             or fmt not in ("csv.gz", "parquet") or (_DIRECT_FORMAT == "csv.gz" and fmt != "csv.gz")):
-        raise Level2Error("V3 交付信息异常。")
+        raise Level2Error("交付信息异常。")
     result = directory / ("result." + fmt)
     remaining = int(size)
     with _staging(directory) as part:
@@ -296,7 +296,7 @@ def _receive_direct(response, directory):
             while remaining:
                 chunk = response.read(min(remaining, _CHUNK))
                 if not chunk:
-                    raise Level2Error("V3 文件未收齐。")
+                    raise Level2Error("文件未收齐。")
                 out.write(chunk)
                 remaining -= len(chunk)
             out.flush()
@@ -304,12 +304,12 @@ def _receive_direct(response, directory):
         with part.open("rb") as src:
             if fmt == "parquet":
                 if int(size) < 12 or src.read(4) != b"PAR1":
-                    raise Level2Error("V3 Parquet 文件异常。")
+                    raise Level2Error("Parquet 文件异常。")
                 src.seek(-4, 2)
                 if src.read(4) != b"PAR1":
-                    raise Level2Error("V3 Parquet 文件异常。")
+                    raise Level2Error("Parquet 文件异常。")
             elif int(size) < 18 or src.read(3) != b"\x1f\x8b\x08":
-                raise Level2Error("V3 CSV.gz 文件异常。")
+                raise Level2Error("CSV.gz 文件异常。")
         _commit(part, result)
     return result
 
@@ -451,10 +451,10 @@ def _warn_recovered():
 
 class Level2:
     def __init__(self, origin=_SITE, cache_dir=None, *, api_key=None, edge_origin=None, sample_client="sdk",
-                 keep_alive=True, delivery="v2"):
-        """V2 confirms after receipt. Opt-in V3 charges before the response is sent."""
+                 keep_alive=True, delivery="v3"):
+        """Official queries charge for the compressed result before sending it."""
         if delivery not in ("v2", "v3") or type(keep_alive) is not bool:
-            raise ValueError("delivery must be 'v2' or 'v3'; keep_alive must be a bool")
+            raise ValueError("请移除 delivery 参数，keep_alive 应为布尔值。")
         self._delivery = delivery
         if sample_client not in ("sdk", "mcp", None):
             raise ValueError("sample_client must be sdk, mcp or None")
@@ -642,7 +642,9 @@ class Level2:
                         delay = 30
                     raise Level2Error(message or f"查询繁忙，未受理、未扣量。请在 {delay} 秒后重试。",
                                       429, retry_after=delay)
-                raise Level2Error(message or "Unexpected edge response", response.status)
+                failure = Level2Error(message or "Unexpected edge response", response.status)
+                failure.export_failed = isinstance(error, dict) and error.get("code") == "export_failed"
+                raise failure
             yield response
 
     def _cache_scope(self, symbol):
@@ -698,8 +700,8 @@ class Level2:
         """Return a cached .csv.gz Path for pandas.read_csv, or None for an empty query.
 
         refresh=True bypasses completed results and may consume traffic again.
-        Retry with identical arguments and the same cache to resume a lost confirmation.
-        For V3, a 410 means the retry expired; check billing before starting a new order.
+        Retry with identical arguments and the same cache within 30 minutes of the initial charge.
+        A 410 means the retry expired; check billing before starting a new order.
         """
         started = perf_counter()
         with self._download(symbol, start_date, end_date, channel, fields, start_time, end_time,
@@ -717,7 +719,7 @@ class Level2:
         """Download serially, returning (symbol, trading day, path or None) tuples.
 
         Each uncached symbol/day is billed separately. Repeat with the same
-        arguments and cache to resume, including an interrupted confirmation.
+        arguments and cache to recover an interrupted download.
         """
         if not isinstance(symbols, (list, tuple)) or not symbols:
             raise ValueError("symbols 应为非空证券代码列表")
@@ -790,7 +792,7 @@ class Level2:
             pinned = ""
         if pinned:
             self._report_notices("", [{"code": "end_clipped", "level": "warning",
-                                       "message": f"正在恢复 V3 订单，沿用原截止日 {pinned}。"}])
+                                       "message": f"正在恢复上次下载，沿用原截止日 {pinned}。"}])
         query["end_date"] = pinned or self._effective_end(start_date, end_date, channel)
         if next(_trading_days(start_date, query["end_date"]), None) is None:
             self._metrics.timings["source"] = "closed"
@@ -820,7 +822,7 @@ class Level2:
 
             direct_retry = (directory / "v3-retry").exists()
             if direct_retry and (pending or self._delivery != "v3"):
-                raise Level2Error("有未完成的 V3 订单，请先用原 SDK 和 delivery='v3' 恢复并核对扣量。")
+                raise Level2Error("有未完成的订单，请保留原缓存，使用原来的下载方式重试并核对扣量。")
             current = _generation(directory)
             joined = refresh and current is not None and before != current
             retry_export = as_csv and (directory / "converting").is_file()
@@ -856,6 +858,9 @@ class Level2:
                 pending = [p for p in pending if p.parent == original]
                 if len(pending) != 1:
                     raise Level2Error("存在多笔待确认下载，请保留缓存，用原证券写法重试并核对历史扣量。")
+            # Explicit legacy transport is only for private servers and saved receipts.
+            if not pending and edge.hostname == "level2.dataflowserver.org" and self._delivery == "v2":
+                raise Level2Error("旧下载方式已停用。请移除 delivery 参数。新下载在发送文件前扣量。")
             if self._delivery == "v3" and not pending and requested != directory:
                 with _locked(requested):
                     _save_missing(requested, "v3-end", query["end_date"])
@@ -896,11 +901,12 @@ class Level2:
                 return None if result.name == "empty" else result
         except (OSError, HTTPException, Level2Error) as exc:
             status = getattr(exc, "status", None)
-            if not retry and status in (400, 401, 402, 403, 404, 422, 429):
+            if not retry and (status in (400, 401, 402, 403, 404, 422, 429)
+                              or getattr(exc, "export_failed", False)):
                 marker.unlink()
                 raise
-            hint = ("V3 重试冲突或已过期，请先核对历史扣量，未自动新建订单。" if status in (409, 410)
-                    else "V3 可能已扣量。请保留缓存，30 分钟内用相同密钥、实际日期和参数重试。")
+            hint = ("无法恢复这笔下载，请先核对历史扣量。未自动新建订单。" if status in (409, 410)
+                    else "文件未收齐，可能已扣量。请保留缓存，在首次扣量后 30 分钟内用原条件重试。")
             error = Level2Error(hint, status, retry_after=getattr(exc, "retry_after", None))
             error.retry_file = marker
             raise error from None
