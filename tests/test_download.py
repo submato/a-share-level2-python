@@ -1,8 +1,10 @@
+import base64
 import csv
 import gzip
 import json
 import os
 import sys
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from http.client import HTTPResponse, RemoteDisconnected
@@ -612,6 +614,63 @@ class Level2DownloadTests(TestCase):
         self.assertEqual(client.last_missing_days, ())
         self.assertFalse((path.parent / "missing-days").exists())
 
+    @staticmethod
+    def notice_headers(*items):
+        raw = json.dumps(items, ensure_ascii=False).encode()
+        return {"X-Level2-Warnings": base64.b64encode(raw).decode()}
+
+    def test_dynamic_notices_survive_resume_and_cache_without_duplicate_legacy_warning(self):
+        client = self.client_for(edge_origin="https://level2.dataflowserver.org")
+        notice = {"code": "new_source_delay", "level": "info", "message": "上游发布延迟。",
+                  "details": {"minutes": 15}}
+        partial = {"code": "partial_rows", "level": "warning", "message": "当日仅部分成交可用。"}
+        headers = self.notice_headers(notice, partial)
+        headers["X-Level2-Partial-Days"] = "2025-03-03:4"
+        self.connection.getresponse.side_effect = [
+            self.query(**headers), response(503), response(body=self.receipt),
+            self.query(), response(body=self.receipt)]
+        with self.assertRaises(sdk.Level2Error):
+            client.download(*self.args)
+        for _ in range(2):
+            with warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                self.assertEqual(client.download(*self.args).read_bytes(), self.csv)
+            self.assertEqual([str(w.message) for w in seen], [notice["message"], partial["message"]])
+            self.assertEqual(client.last_dropped_rows, {"2025-03-03": 4})
+            self.assertEqual(client.last_warnings, (notice, partial))
+            client.last_warnings[0]["details"].clear()
+            self.assertEqual(client.last_warnings[0], notice)
+        self.assertEqual(len(self.paths()), 3)
+        client.download(*self.args, refresh=True)
+        self.assertEqual(client.last_warnings, ())
+
+    def test_unknown_notice_on_empty_result_and_invalid_header_fallback(self):
+        client = self.client_for()
+        item = {"code": "special_day", "level": "warning", "message": "当日无交易。"}
+        self.connection.getresponse.side_effect = [
+            response(204, **self.notice_headers(item)),
+            response(204, **{"X-Level2-Warnings": "not-base64", "X-Level2-Missing-Days": "2025-03-03"})]
+        for _ in range(2):
+            with self.assertWarnsRegex(RuntimeWarning, "当日无交易"):
+                self.assertIsNone(client.download(*self.args))
+            self.assertEqual(client.last_warnings, (item,))
+        with self.assertWarnsRegex(RuntimeWarning, "2025-03-03"):
+            client.download(*self.args, refresh=True)
+        self.assertEqual(client.last_warnings[0]["code"], "missing_days")
+        self.assertEqual(len(self.paths()), 2)
+
+    def test_range_notice_is_not_saved_with_the_clipped_result(self):
+        client = self.client_for()
+        item = {"code": "end_clipped", "level": "warning", "message": "范围已调整至 2025-03-04。"}
+        self.connection.getresponse.side_effect = [
+            response(body={"latest": self.args[2]}, **self.notice_headers(item)), response(204)]
+        with self.assertWarnsRegex(RuntimeWarning, "范围已调整"):
+            client.download(*self.args[:2], "2099-12-31")
+        self.assertEqual(client.last_warnings, (item,))
+        client.download(*self.args)
+        self.assertEqual(client.last_warnings, ())
+        self.assertEqual(len(self.paths()), 2)
+
     def test_future_ranges_resolve_before_cache_and_daily_batch(self):
         client = self.client_for(edge_origin="https://level2.dataflowserver.org")
         args = ("600489.SH", "2026-12-24", "2026-12-31", "orders")
@@ -633,7 +692,7 @@ class Level2DownloadTests(TestCase):
             now.now.return_value.date.return_value = sdk.date(2026, 12, 28)
             with self.assertWarnsRegex(RuntimeWarning, "2026-12-28"):
                 self.assertNotEqual(client.download(*args), path)
-        self.assertEqual(self.paths()[0], "/level2/v1/availability/orders")
+        self.assertEqual(self.paths()[0], "/level2/v1/availability/orders?end_date=2026-12-31")
         self.assertEqual([json.loads(c.args[2])["end_date"] for c in self.connection.request.call_args_list
                           if c.args[1] == "/level2/v2/query"], ["2026-12-25", "2026-12-28"])
 

@@ -1,4 +1,5 @@
 """DataFlow Level2 historical data client."""
+import base64
 import csv
 import gzip
 import io
@@ -7,6 +8,7 @@ import os
 import re
 import warnings
 from contextlib import ExitStack, closing, contextmanager
+from copy import deepcopy
 from datetime import date, datetime, time as clock, timedelta, timezone
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPSConnection, RemoteDisconnected
@@ -160,6 +162,23 @@ def _commit(part, destination):
 _PARTIAL_DAY = r"[0-9]{4}-[0-9]{2}-[0-9]{2}:[1-9][0-9]{0,9}(?:@[0-9]{9})?"
 
 
+def _decode_warnings(raw):
+    """Optional UTF-8 JSON metadata. Never reject a delivery for an unknown notice."""
+    if not raw or len(raw) > 2048:
+        return []
+    try:
+        items = json.loads(base64.b64decode(raw, validate=True).decode("utf-8"))
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict)
+            and isinstance(item.get("code"), str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", item["code"])
+            and item.get("level") in ("info", "warning", "error")
+            and isinstance(item.get("message"), str) and item["message"].strip()
+            and item["message"].isprintable() and isinstance(item.get("details", {}), dict)]
+
+
 def _coverage_headers(response):
     missing = response.getheader("X-Level2-Missing-Days", "")
     partial = response.getheader("X-Level2-Partial-Days", "")
@@ -223,7 +242,7 @@ def _receive(response, directory):
 def _invalidate(directory, keep=None):
     # The CSV may be either the original delivery or a local Parquet export.
     # A refresh must invalidate that export even when only query() was called.
-    for name in (*_RESULTS, "converting", "missing-days", "result-partial"):
+    for name in (*_RESULTS, "converting", "missing-days", "result-partial", "result-warnings"):
         path = directory / name
         if path != keep:
             path.unlink(missing_ok=True)
@@ -260,9 +279,11 @@ def _decrypt(pending, directory, size, key, ciphers):
         _invalidate(directory, keep=result)
     _save_missing(directory, "missing-days", _missing(pending.parent, "pending-days"))
     _save_missing(directory, "result-partial", _missing(pending.parent, "pending-partial"))
+    _save_missing(directory, "result-warnings", _missing(pending.parent, "pending-warnings"))
     pending.unlink()
     (pending.parent / "pending-days").unlink(missing_ok=True)
     (pending.parent / "pending-partial").unlink(missing_ok=True)
+    (pending.parent / "pending-warnings").unlink(missing_ok=True)
     return result
 
 
@@ -386,11 +407,33 @@ class Level2:
         """按交易日列出剔除的异常行数，不代表缺失的成交笔数。"""
         return dict(getattr(self._metrics, "dropped_rows", {}))
 
+    @property
+    def last_warnings(self):
+        """本线程最近一次查询的提示（含缓存命中）；按 code 判断，勿解析文案。"""
+        return tuple(deepcopy(getattr(self._metrics, "notices", [])))
+
+    def _notice_header(self, response):
+        raw = response.getheader("X-Level2-Warnings", "")
+        items = _decode_warnings(raw)
+        if not items or (self._key and self._key in json.dumps(items, ensure_ascii=False)):
+            return ""
+        return raw
+
+    def _report_notices(self, encoded, fallback):
+        items = _decode_warnings(encoded)
+        codes = {item["code"] for item in items}
+        items.extend(item for item in fallback if item["code"] not in codes)
+        for item in items:
+            self._metrics.notices.append(item)
+            warnings.warn(item["message"], RuntimeWarning, stacklevel=4)
+
     def _report_missing(self, directory):
+        fallback = []
         raw = _missing(directory)
         if raw:
             self._metrics.missing_days = tuple(raw.split(","))
-            warnings.warn(f"以下交易日无该证券记录，结果未补零：{raw}", RuntimeWarning, stacklevel=4)
+            fallback.append({"code": "missing_days", "level": "warning",
+                             "message": f"以下交易日无该证券记录，结果未补零：{raw}"})
         partial = _missing(directory, "result-partial")
         if partial:
             notes = []
@@ -402,7 +445,9 @@ class Level2:
                 if first:
                     note += f"，早盘有缺口，首笔可用成交为 {first[:2]}:{first[2:4]}:{first[4:6]}.{first[6:]}"
                 notes.append(note)
-            warnings.warn("数据不完整：" + "；".join(notes), RuntimeWarning, stacklevel=4)
+            fallback.append({"code": "partial_rows", "level": "warning",
+                             "message": "数据不完整：" + "；".join(notes)})
+        self._report_notices(_missing(directory, "result-warnings"), fallback)
 
     @property
     def last_timings(self):
@@ -428,10 +473,11 @@ class Level2:
         prefix = "/level2" if edge.hostname == "level2.dataflowserver.org" else ""
         conn = self._connection(edge, 15)
         try:
-            conn.request("GET", f"{prefix}/v1/availability/{channel.strip().lower()}")
+            conn.request("GET", f"{prefix}/v1/availability/{channel.strip().lower()}?end_date={end}")
             with conn.getresponse() as response:
                 if response.status != 200:
                     raise ValueError
+                notices = self._notice_header(response)
                 latest = json.loads(response.read(1024))["latest"]
                 if (not isinstance(latest, str) or date.fromisoformat(latest).isoformat() != latest
                         or latest > today.isoformat()):
@@ -442,8 +488,8 @@ class Level2:
             conn.close()
         if latest < start:
             raise Level2Error(f"所选区间尚无可用交易日，最新可用交易日为 {latest}。本次未扣流量。", 400)
-        warnings.warn(f"结束日期 {end} 在未来，已自动截取至最新可用交易日 {latest}。",
-                      RuntimeWarning, stacklevel=3)
+        self._report_notices(notices, [{"code": "end_clipped", "level": "warning",
+                                       "message": f"结束日期 {end} 在未来，已自动截取至最新可用交易日 {latest}。"}])
         return latest
 
     @contextmanager
@@ -563,7 +609,9 @@ class Level2:
             unique.setdefault(tag, symbol)
         results = []
         self._metrics.timings = {"source": "closed"}
+        self._metrics.notices = []
         end_date = self._effective_end(start_date, end_date, channel)
+        batch_notices = self._metrics.notices
         for day in _trading_days(start_date, end_date):
             for symbol in unique.values():
                 try:
@@ -572,6 +620,10 @@ class Level2:
                 except (Level2Error, OSError, HTTPException) as exc:
                     exc.add_note(f"批量下载停在 {symbol} {day}。保留缓存，使用相同参数重跑可续传。")
                     raise
+                finally:
+                    if self._metrics.notices is not batch_notices:
+                        batch_notices.extend(self._metrics.notices)
+                        self._metrics.notices = batch_notices
                 results.append((symbol, day, path))
         return results
 
@@ -581,6 +633,7 @@ class Level2:
         self._metrics.timings = {}
         self._metrics.missing_days = ()
         self._metrics.dropped_rows = {}
+        self._metrics.notices = []
         if type(refresh) is not bool:
             raise ValueError("refresh must be a bool")
         edge, prefix, tag = self._cache_scope(symbol)
@@ -699,15 +752,18 @@ class Level2:
                 headers = perf_counter()
                 timings["query_s"] = headers - start
                 missing, partial = _coverage_headers(response)
+                notices = self._notice_header(response)
                 if response.status == 204:
                     empty.touch()
                     _invalidate(directory, keep=empty)
                     _save_missing(directory, "missing-days", missing)
                     _save_missing(directory, "result-partial", partial)
+                    _save_missing(directory, "result-warnings", notices)
                     return None
                 # Keep the previous paid result's coverage until a refresh commits.
                 _save_missing(directory, "pending-days", missing)
                 _save_missing(directory, "pending-partial", partial)
+                _save_missing(directory, "pending-warnings", notices)
                 pending = _receive(response, directory)
                 timings["download_s"] = perf_counter() - headers
                 if response.will_close:
@@ -743,6 +799,7 @@ class Level2:
                 pending.unlink()
                 (pending.parent / "pending-days").unlink(missing_ok=True)
                 (pending.parent / "pending-partial").unlink(missing_ok=True)
+                (pending.parent / "pending-warnings").unlink(missing_ok=True)
             raise
         finally:
             timings["confirm_s"] = perf_counter() - start
