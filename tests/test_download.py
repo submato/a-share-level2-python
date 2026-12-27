@@ -612,6 +612,60 @@ class Level2DownloadTests(TestCase):
         self.assertEqual(client.last_missing_days, ())
         self.assertFalse((path.parent / "missing-days").exists())
 
+    def test_future_ranges_resolve_before_cache_and_daily_batch(self):
+        client = self.client_for(edge_origin="https://level2.dataflowserver.org")
+        args = ("600489.SH", "2026-12-24", "2026-12-31", "orders")
+        info = {"latest": "2026-12-25"}
+        self.connection.getresponse.side_effect = [
+            response(body=info), self.query(), response(body=self.receipt), response(body=info),
+            response(body={"latest": "2026-12-28"}), self.query(), response(body=self.receipt)]
+        with patch.object(sdk, "datetime") as now:
+            now.now.return_value.date.return_value = sdk.date(2026, 12, 27)
+            with self.assertRaisesRegex(sdk.Level2Error, "未来日期"):
+                client.download("600489.SH", "2026-12-29", "2026-12-29", "orders")
+            self.assertFalse(self.paths())
+            with self.assertWarnsRegex(RuntimeWarning, "2026-12-31.*2026-12-25"):
+                path = client.download(*args)
+            self.assertEqual(client.download(*args[:2], "2026-12-25", "orders"), path)
+            with self.assertWarns(RuntimeWarning), patch.object(client, "download", return_value=path):
+                rows = client.download_batch([args[0]], *args[1:])
+            self.assertEqual([r[1] for r in rows], ["2026-12-24", "2026-12-25"])
+            now.now.return_value.date.return_value = sdk.date(2026, 12, 28)
+            with self.assertWarnsRegex(RuntimeWarning, "2026-12-28"):
+                self.assertNotEqual(client.download(*args), path)
+        self.assertEqual(self.paths()[0], "/level2/v1/availability/orders")
+        self.assertEqual([json.loads(c.args[2])["end_date"] for c in self.connection.request.call_args_list
+                          if c.args[1] == "/level2/v2/query"], ["2026-12-25", "2026-12-28"])
+
+    def test_partial_rows_survive_confirmation_retry_and_cache_until_refresh(self):
+        client = self.client_for(edge_origin="https://level2.dataflowserver.org")
+        args = ("600489.SH", "2021-04-26", "2021-04-26")
+        self.connection.getresponse.side_effect = [
+            self.query(**{"X-Level2-Partial-Days": "2021-04-26:4@102056330"}), response(503),
+            response(body=self.receipt), self.query(), response(body=self.receipt)]
+        with self.assertRaises(sdk.Level2Error):
+            client.download(*args)
+        for _ in range(2):
+            with self.assertWarnsRegex(RuntimeWarning, "剔除 4 条.*10:20:56.330"):
+                self.assertEqual(client.download(*args).read_bytes(), self.csv)
+            self.assertEqual(client.last_dropped_rows, {"2021-04-26": 4})
+            self.assertEqual(client.last_missing_days, ())
+        query, confirm, _ = self.connection.request.call_args_list
+        self.assertEqual(query.args[3]["X-Level2-Partial"], "report")
+        self.assertNotIn("X-Level2-Partial", confirm.args[3])
+        client.download(*args, refresh=True)
+        self.assertEqual(client.last_dropped_rows, {})
+
+    def test_malformed_partial_refresh_never_replaces_paid_cache(self):
+        client = self.client_for(edge_origin="https://level2.dataflowserver.org")
+        self.connection.getresponse.side_effect = [
+            self.query(), response(body=self.receipt), response(204, **{"X-Level2-Partial-Days": "bad"})]
+        path = client.download(*self.args)
+        with self.assertRaisesRegex(sdk.Level2Error, "异常记录列表"):
+            client.download(*self.args, refresh=True)
+        self.assertEqual(client.download(*self.args), path)
+        self.assertEqual(path.read_bytes(), self.csv)
+
     def test_empty_range_keeps_coverage_without_confirmation(self):
         client = self.client_for(edge_origin="https://level2.dataflowserver.org")
         self.connection.getresponse.side_effect = [

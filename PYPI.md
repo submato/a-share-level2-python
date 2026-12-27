@@ -33,6 +33,9 @@ print(f"{len(large)} 笔，合计 {sum(large):,.2f} 元")
 
 先用一只股票、一个交易日试查。集合竞价阶段要看盘口变化，请用 `channel="quotes"`。空结果时先核对上市日期、停牌、通道和时段，不要反复刷新。HTTP 402 请[检查剩余额度](https://level2.dataflowserver.org/products/level2/api/recharge/?utm_source=pypi&utm_medium=package&utm_campaign=level2_2026_q4&utm_content=pypi_balance_help)；429 请降低并发并按 `retry_after` 等待。
 
+0.1.7 起，纯未来日期直接报错，不扣量。结束日期在未来时先联网获取该通道最新可用交易日，提示并以实际截止日查询或读取缓存。新数据发布后区间变长，整段重查可能重新扣量。按北京时间判断。
+服务端剔除无效时间或已核实损坏的记录时，SDK 发出 `RuntimeWarning`，可用 `client.last_dropped_rows` 读取各日剔除行数。剔除行数不等于缺失笔数。
+
 0.1.6 起，跨日查询遇到该证券全天无记录时保留其他交易日，发出 `RuntimeWarning`，不补零。
 通过 `client.last_missing_days` 查看缺失日期，缓存命中也会提示。缺日不代表停牌或零成交；
 仅指定时段无记录不计为缺日。缺源文件或读取异常仍会报错，超过 256 个缺日请分段查询。
@@ -42,7 +45,7 @@ print(f"{len(large)} 笔，合计 {sum(large):,.2f} 元")
 `query()` 可直读 Parquet，保留列顺序、日期字符串、九位时间文本和可空 `UInt64` 编号。
 `download()` 按需在本机分批转为压缩 CSV。转换中断时，保留缓存并用原参数重试即可。
 
-两种方法共用缓存，命中不联网、不扣量。升级后可继续使用旧缓存和待确认文件。
+两种方法共用缓存，历史区间命中不联网、不扣量。升级后可继续使用旧缓存和待确认文件。
 默认缓存目录为 `~/.cache/dataflow-l2/`。
 
 0.1.4 起自动跳过周末和 2007–2026 年已知的交易所休市日。`download_batch()` 按交易日、

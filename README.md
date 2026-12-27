@@ -96,6 +96,8 @@ else:
 
 ### 批量查询之前
 
+- **未来日期**：按北京时间判断。只查未来日期会直接报错，不扣量。跨未来日期时，SDK 先查询该通道最新可用交易日，发出 `RuntimeWarning`，再按实际截止日查缓存或拆分批次。例如，最新数据到 12 月 25 日时，查询 12 月整月只交付到 25 日。新数据入库后实际区间可能变长，重新整段下载可能再次扣量；只补新数据请从下一交易日开始，重试旧下载请使用提示中的实际截止日。
+- **部分记录异常**：支持异常行报告的服务会剔除时间无效或已核实损坏的记录，保留其余数据。请留意 `RuntimeWarning`，并用 `client.last_dropped_rows` 查看按交易日统计的剔除行数（如 `{'2021-04-26': 4}`）。这是筛选时段前的异常行数，不是实际缺失的成交笔数。缓存命中也会提示，要求完整交易日的研究应排除相应日期。
 - **跨日缺记录**：支持缺日报告的服务会跳过没有该证券记录的交易日，不补零。`download()` 和 `query()` 会发出 `RuntimeWarning`，可用 `client.last_missing_days` 读取最近一次查询的缺日元组（如 `('2022-06-27',)`），命中缓存也会提示。仅所选时段为空不算缺日。缺日不代表停牌或零成交。缺少源文件或读取失败仍会报错；超过 256 个缺日请分段查询。
 - **空结果**：检查代码后缀、上市日期、停牌与数据覆盖。短窗口无成交不代表整天没行情；扩大时段或换通道属于新查询，可能扣量。不要循环刷新空结果。
 - **HTTP 402**：先[检查余额或补充流量](https://level2.dataflowserver.org/products/level2/api/recharge/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=sdk_balance_help)，也可缩短日期范围、减少字段。不要反复提交原请求。
@@ -157,7 +159,7 @@ path = client.download("588080.SH", "2026-12-04", "2026-12-04",
 ```sh
 uv venv --python 3.12
 uv build --out-dir dist
-uv pip install dist/dataflow_l2-0.1.6-*.whl 'cryptography>=42' 'pandas>=2'
+uv pip install dist/dataflow_l2-0.1.7-*.whl 'cryptography>=42' 'pandas>=2'
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
