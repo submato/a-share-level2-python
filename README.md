@@ -8,6 +8,8 @@
 
 Python SDK for on-demand historical China A-share Level 2 data (SSE and SZSE): tick-by-tick trades, individual orders and 10-level order book snapshots. Fixed sample free; custom queries metered. No live market feed.
 
+> DataFlow 其他产品 · [小红书数据 API](https://dataflowserver.org/?utm_source=github&utm_medium=repository&utm_campaign=dataflow_cross_promo&utm_content=level2_python_readme)：按品牌或产品关键词搜索笔记、读取评论。查看 [Python 示例](https://github.com/submato/xhscrawl)。
+
 ## 安装
 
 Python 3.11+。**自选历史新查询需要 0.1.11 或更高版本**。在运行脚本的 Python 环境中从 [PyPI](https://pypi.org/project/dataflow-l2/) 安装或升级：
