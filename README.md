@@ -1,5 +1,11 @@
 # A股 Level2 历史数据 API · DataFlow Python SDK
 
+## 感谢以下赞助商
+
+| 赞助商 | 服务 |
+| --- | --- |
+| **[DataFlow 小红书 API](https://dataflowserver.org/?utm_source=github&utm_medium=repository&utm_campaign=dataflow_cross_promo&utm_content=level2_python_readme)** | 按关键词搜索笔记、读取评论和博主资料 · [Python 示例](https://github.com/submato/xhscrawl) · [MCP](https://github.com/submato/apiserver-xhs-mcp) |
+
 **用 Python 实时查询已入库的沪深 A 股 Level2 历史数据。** `dataflow-l2` 按股票、日期、时段和字段查询逐笔成交、逐笔委托与十档盘口快照。只研究一只股票时，无需先下载全市场文件。这里的实时查询不提供盘中行情推送。
 
 [免登录预览 100 笔真实成交](https://level2.dataflowserver.org/products/level2/api/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=sdk_sample_preview#free-sample) · [单股查询示例](#单股查询示例) · [数据覆盖与计费](https://level2.dataflowserver.org/products/level2/api/?utm_source=github&utm_medium=repository&utm_campaign=level2_2026_q4&utm_content=sdk_readme_pricing#pricing) · [全市场整包与 CSV 字段](https://github.com/submato/ashare-l2)
@@ -7,8 +13,6 @@
 `sample_trades()` 免费试读，无需密钥。自选明细使用独立的 API 流量包：`query()` 返回 pandas DataFrame，`download()` 保存压缩 CSV。命中本地缓存不重复扣量。
 
 Python SDK for on-demand historical China A-share Level 2 data (SSE and SZSE): tick-by-tick trades, individual orders and 10-level order book snapshots. Fixed sample free; custom queries metered. No live market feed.
-
-> DataFlow 其他产品 · [小红书数据 API](https://dataflowserver.org/?utm_source=github&utm_medium=repository&utm_campaign=dataflow_cross_promo&utm_content=level2_python_readme)：按品牌或产品关键词搜索笔记、读取评论。查看 [Python 示例](https://github.com/submato/xhscrawl)。
 
 ## 安装
 
